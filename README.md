@@ -11,13 +11,13 @@ Adds Voice Control mode to the Mini Airways Mod branch, reusing core controls an
 
 ## Preview
 
-| English | 简体中文 |
-| :---: | :---: |
-| ![Voice Control Settings (English)](./media/voice-settings-en.png) | ![语音控制设置（简体中文）](./media/voice-settings-zh.png) |
+| English | 
+| :---: | 
+| ![Voice Control Settings (English)](./media/voice-settings-en.png) | 
 
 ## Installation
 
-> Requires the Steam Mod branch of **Mini Airways** with **BepInEx 5** installed.
+> Requires the Steam Mod branch of **Mini Airways**.
 
 1. Download the latest release from the [Releases](https://github.com/liamkrabs/MiniAirwaysVoiceMod/releases/) page.
 2. Exit the game, extract the archive, and merge the `BepInEx` folder into your game's root directory (keep your existing config, offline models, and other mods).
@@ -39,13 +39,13 @@ Adds Voice Control mode to the Mini Airways Mod branch, reusing core controls an
 
 <h2 id="迷你空管语音控制">迷你空管语音控制</h2>
 
-> 为《迷你空管》Mod 分支加入语音管制模式，操作逻辑及部分 UI 复用自正式版同名玩法。需要 **BepInEx 5**。
+> 为《迷你空管》Mod 分支加入语音管制模式，操作逻辑及部分 UI 复用自正式版同名玩法。
 
 ### 预览
 
-| 简体中文 | English |
-| :---: | :---: |
-| ![语音控制设置（简体中文）](./media/voice-settings-zh.png) | ![Voice Control Settings (English)](./media/voice-settings-en.png) |
+| 简体中文 | 
+| :---: | 
+| ![语音控制设置（简体中文）](./media/voice-settings-zh.png) | 
 
 ### 安装
 
