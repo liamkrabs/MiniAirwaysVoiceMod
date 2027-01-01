@@ -8,6 +8,7 @@ using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using SherpaOnnx;
+using MiniAirwaysVoiceMod.Grammar;
 
 namespace MiniAirwaysVoiceMod.Core
 {
@@ -41,6 +42,10 @@ namespace MiniAirwaysVoiceMod.Core
         private readonly object _lock = new object();
         private OfflineRecognizer _recognizer;
         private OfflineRecognizer _alternateVerifier;
+        private IntPtr _ortLibrary;
+        private SenseVoiceOnnx _secondary;
+        private WaypointEvidence _evidence;
+        private bool _verifierUnavailable;
         private string _alternateVerifierLang = "";
         private bool _alternateSpoken;
         private OfflineSpeechDenoiser _denoiser;
@@ -80,6 +85,9 @@ namespace MiniAirwaysVoiceMod.Core
                 _denoiser?.Dispose();
                 _denoiser = null;
                 _nativePreloaded = false;
+                CloseVerifier();
+                _ortLibrary = IntPtr.Zero;
+                _verifierUnavailable = false;
                 _inferenceVerified = false;
                 _pluginDirectory = pluginDir ?? "";
             }
@@ -242,11 +250,12 @@ namespace MiniAirwaysVoiceMod.Core
                 // Both practice and flight preserve spoken callsign and runway digits.
                 try
                 {
-                    EnsureWarmed(keepSpokenWords: true, model: model);
+                    PrepareDecoder(null, true, model, warmVerifier: true);
                     // Prepare the second language off the game thread, before
                     // the first Chinese command ending in an English name.
                     lock (_lock)
-                        if (_recognizer != null && _warmedModel == OfflineFile.SenseVoice && _warmedLanguage == "zh")
+                        if (_recognizer != null && _warmedModel == OfflineFile.SenseVoice && _warmedLanguage == "zh" &&
+                            !VerifierReady())
                             AlternateDecoder("en", true);
                 }
                 catch { }
@@ -254,6 +263,9 @@ namespace MiniAirwaysVoiceMod.Core
         }
 
         public void EnsureWarmed(string language = null, bool keepSpokenWords = false, string model = OfflineFile.SenseVoice)
+            => PrepareDecoder(language, keepSpokenWords, model, warmVerifier: false);
+
+        private void PrepareDecoder(string language, bool keepSpokenWords, string model, bool warmVerifier)
         {
             string svLang = MapSenseVoiceLanguage(language ?? PreferredLanguage);
             // Whisper has no equivalent inverse text normalization switch.
@@ -277,6 +289,8 @@ namespace MiniAirwaysVoiceMod.Core
                     foreach (var file in OfflineFile.ForModel(model))
                         file.Verify(ModelPath(model, file.Name));
                 PreloadNativeLibraries();
+                if (model != OfflineFile.SenseVoice || !keepSpokenWords)
+                    CloseVerifier();
                 bool saveNormalized = !reuse && _recognizer != null && !_keepSpokenWords && keepSpokenWords
                     && _warmedModel == model && _warmedLanguage == svLang;
                 if (_warmedModel != model || saveNormalized)
@@ -303,6 +317,18 @@ namespace MiniAirwaysVoiceMod.Core
                     _recognizer = _alternateVerifier;
                     _alternateVerifier = null;
                     _alternateVerifierLang = "";
+                }
+                else if (warmVerifier && model == OfflineFile.SenseVoice && svLang == "zh" &&
+                         !_verifierUnavailable && _secondary == null && _alternateVerifier == null &&
+                         RuntimeInformation.IsOSPlatform(OSPlatform.Windows) && Environment.ProcessorCount >= 4)
+                {
+                    // Both sessions use the same verified files. This worker holds
+                    // _lock throughout, so no session is published half-initialized.
+                    // CreateRecognizer reads the selected model without taking _lock.
+                    var primary = Task.Run(() => CreateRecognizer(svLang, keepSpokenWords));
+                    CreateVerifier();
+                    try { _recognizer = primary.GetAwaiter().GetResult(); }
+                    catch { CloseVerifier(); throw; }
                 }
                 else _recognizer = CreateRecognizer(svLang, keepSpokenWords);
                 _keepSpokenWords = keepSpokenWords;
@@ -415,10 +441,92 @@ namespace MiniAirwaysVoiceMod.Core
             return DecodePcm(samples, sampleRate, language, null, keepSpokenWords, model);
         }
 
-        // Called with _lock held. A spoken-word decoder and an ITN decoder
-        // for the same language are not interchangeable.
+        // The verifier replaces the English spare session, never the primary
+        // decoder. All accesses (including model changes) hold _lock.
+        private void CloseVerifier()
+        {
+            _secondary?.Dispose();
+            _secondary = null;
+            _evidence = null;
+        }
+
+        private bool VerifierReady()
+        {
+            if (_verifierUnavailable || _warmedModel != OfflineFile.SenseVoice ||
+                !_keepSpokenWords || _recognizer == null) return false;
+            if (_secondary != null) return true;
+            _alternateVerifier?.Dispose();
+            _alternateVerifier = null;
+            _alternateVerifierLang = "";
+            return CreateVerifier();
+        }
+
+        private bool CreateVerifier()
+        {
+            try
+            {
+                _secondary = new SenseVoiceOnnx(_ortLibrary, ModelFilePath, TokensFilePath);
+                _evidence = new WaypointEvidence(_secondary.Tokens);
+                return true;
+            }
+            catch (Exception) { DisableVerifier(); return false; }
+        }
+
+        private void DisableVerifier()
+        {
+            CloseVerifier();
+            _verifierUnavailable = true;
+            Plugin.Log?.LogInfo("Acoustic verifier unavailable, retaining standard decoding.");
+        }
+
+        // A different language/model may have been selected by a queued job.
+        // Use the existing verifier session under the same lock, never a third model.
+        internal MandarinEvidence VerifyMandarin(float[] speech, int rate)
+        {
+            lock (_lock)
+            {
+                if (_warmedLanguage != "zh" || !VerifierReady()) return null;
+                try
+                {
+                    var evidence = new MandarinEvidence(_secondary.Tokens);
+                    var free = _secondary.Decode(speech, rate, alternateLanguageToken: true, observe: evidence.Observe);
+                    return RadioNormalizer.IsBlocked(free, false) ? null : evidence;
+                }
+                catch (Exception) { DisableVerifier(); return null; }
+            }
+        }
+
+        private bool TryEnglish(float[] samples, int rate, out string text)
+        {
+            text = "";
+            if (!VerifierReady()) return false;
+            try { text = _secondary.Decode(samples, rate); return true; }
+            catch (Exception) { DisableVerifier(); return false; }
+        }
+
+        internal string VerifyFix(float[] speech, int rate, int start, MapVocabulary map, out string transcript,
+            out string needsConfirmation, string[] action = null)
+        {
+            transcript = "";
+            needsConfirmation = null;
+            lock (_lock)
+            {
+                if (!VerifierReady()) return null;
+                try
+                {
+                    var attempt = new WaypointEvidence.Attempt(_evidence, start, action);
+                    transcript = _secondary.Decode(speech, rate, attempt);
+                    var strong = attempt.Match(map.NamedWaypoints);
+                    if (strong == null) needsConfirmation = attempt.Match(map.NamedWaypoints, corroborating: true);
+                    return strong;
+                }
+                catch (Exception) { DisableVerifier(); return null; }
+            }
+        }
+
         private OfflineRecognizer AlternateDecoder(string language, bool spoken)
         {
+            CloseVerifier();
             if (_alternateVerifier != null && _alternateVerifierLang == language && _alternateSpoken == spoken)
                 return _alternateVerifier;
             _alternateVerifier?.Dispose();
@@ -435,6 +543,7 @@ namespace MiniAirwaysVoiceMod.Core
             {
                 // The settings or scene might have changed since the first pass.
                 if (_recognizer == null || _warmedModel != OfflineFile.SenseVoice) return "";
+                if (_warmedLanguage != "en" && TryEnglish(samples, sampleRate, out var text)) return text;
                 var decoder = _warmedLanguage == "en" && _keepSpokenWords ? _recognizer : AlternateDecoder("en", true);
                 using var stream = decoder.CreateStream();
                 stream.AcceptWaveform(sampleRate, samples);
@@ -454,6 +563,14 @@ namespace MiniAirwaysVoiceMod.Core
             {
                 EnsureWarmed(language, keepSpokenWords, model);
                 string target = string.IsNullOrEmpty(alternateLanguage) ? _warmedLanguage : MapSenseVoiceLanguage(alternateLanguage);
+                if (target == "en" && target != _warmedLanguage && TryEnglish(samples, sampleRate, out text))
+                {
+                    // Cross-language retries only parse text; they cannot initiate a second audio replay.
+                    tokens = null;
+                    timestamps = null;
+                    if (string.IsNullOrWhiteSpace(text)) throw new VoiceException("未听到完整口令，请重说");
+                    return text;
+                }
                 var decoder = target == _warmedLanguage ? _recognizer : AlternateDecoder(target, _keepSpokenWords);
                 using var stream = decoder.CreateStream();
                 stream.AcceptWaveform(sampleRate, samples);
@@ -595,6 +712,8 @@ namespace MiniAirwaysVoiceMod.Core
                     catch (DllNotFoundException) { handle = LinuxDlOpen(path, 2 | 0x100); }
                 }
                 if (handle == IntPtr.Zero) throw new VoiceException("本机无法加载 " + file.Name + " (" + GetCurrentRid() + ")");
+                if (file.Name == "onnxruntime.dll" || file.Name == "libonnxruntime.dylib" || file.Name == "libonnxruntime.so")
+                    _ortLibrary = handle;
             }
             _nativePreloaded = true;
         }

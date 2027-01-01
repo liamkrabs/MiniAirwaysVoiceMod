@@ -11,7 +11,7 @@
     <Deterministic>true</Deterministic>
     <Optimize>true</Optimize>
     <GenerateAssemblyInfo>true</GenerateAssemblyInfo>
-    <Version>1.0.0</Version>
+    <Version>1.0.17</Version>
     <GameDir Condition="'$(GameDir)' == '' and $([MSBuild]::IsOSPlatform('OSX'))">$(HOME)/Library/Application Support/Steam/steamapps/common/Mini Airways</GameDir>
     <GameDir Condition="'$(GameDir)' == '' and $([MSBuild]::IsOSPlatform('Linux'))">$(HOME)/.local/share/Steam/steamapps/common/Mini Airways</GameDir>
     <GameDir Condition="'$(GameDir)' == ''">e:/SteamLibrary/steamapps/common/Mini Airways</GameDir>

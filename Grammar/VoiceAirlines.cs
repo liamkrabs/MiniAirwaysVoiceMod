@@ -29,6 +29,11 @@ namespace MiniAirwaysVoiceMod.Grammar
 
     internal static class VoiceAirlines
     {
+        // The Mono Shanghai event uses its own flight number, not the usual ICAO prefix.
+        internal const string ShanghaiTestFlight = "MU919";
+        internal static string CarrierCode(string flight) =>
+            flight == ShanghaiTestFlight ? "CES" : flight.Substring(0, 3).ToUpperInvariant();
+
         internal static readonly VoiceAirline[] Domestic =
         {
             new VoiceAirline("AMU", "澳门航空", "Air Macau", "AIR MACAU", "air-macau", "澳门", 100, 999),

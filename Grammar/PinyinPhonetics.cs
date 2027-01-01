@@ -17,7 +17,11 @@ namespace MiniAirwaysVoiceMod.Grammar
             if (string.IsNullOrWhiteSpace(alias) || string.IsNullOrEmpty(canonicalValue))
                 return;
 
-            string key = PinyinPhonetics.ToSyllableStream(alias);
+            AddKey(PinyinPhonetics.ToSyllableStream(alias), canonicalValue);
+        }
+
+        internal void AddKey(string key, string canonicalValue)
+        {
             if (string.IsNullOrEmpty(key))
                 return;
 
@@ -102,7 +106,7 @@ namespace MiniAirwaysVoiceMod.Grammar
         public static readonly Dictionary<string, string> DigitSyllables = BuildDigitSyllables();
         public static readonly Dictionary<string, string> UnitSyllables = new Dictionary<string, string>(StringComparer.Ordinal)
         {
-            ["zshi/"] = "十",
+            ["zshi-unit/"] = "十",
             ["zbai/"] = "百",
             ["zqian/"] = "千",
             ["whundred/"] = "百",
@@ -155,17 +159,28 @@ namespace MiniAirwaysVoiceMod.Grammar
             ["alpha"] = new[] { "阿法", "阿尔发", "al fa", "alpha法" },
             ["bravo"] = new[] { "布拉窝", "布拉乌", "bra vo", "bavvo" },
             ["echo"] = new[] { "爱可", "艾口", "埃扣", "eco" },
-            ["foxtrot"] = new[] { "fox trot", "福克斯特若特" },
-            ["kilo"] = new[] { "披楼", "基楼", "killo", "kiillo" },
-            ["lima"] = new[] { "里马", "李马", "leema" },
+            ["foxtrot"] = new[] { "fox trot", "福克斯特若特", "福克斯特洛特", "fox street" },
+            ["kilo"] = new[] { "披楼", "基楼", "k 楼", "killo", "kiillo" },
+            ["lima"] = new[] { "里马", "李马", "leema", "lema", "limer", "limmer", "lee ma" },
             ["papa"] = new[] { "帕巴", "pa爸", "pa pa" },
-            ["sierra"] = new[] { "西耶拉", "塞耶拉", "sira" },
+            ["sierra"] = new[] { "西耶拉", "塞耶拉", "sira", "c era", "see era" },
             ["xray"] = new[] { "x ray", "艾克斯瑞", "X 瑞" },
-            ["yankee"] = new[] { "杨基", "洋奇", "yan kee", "yanee", "yannkee" },
-            ["zulu"] = new[] { "祖路", "祖鹿", "朱露" },
+            ["yankee"] = new[] { "杨基", "洋奇", "yan kee", "yanee", "yannkee", "yangee", "yanki" },
+            ["zulu"] = new[] { "祖路", "祖鹿", "朱露", "苏鲁", "su lu" },
             ["nomad"] = new[] { "诺马德", "诺玛德", "诺麦德" },
-            ["whiskey"] = new[] { "威士忌", "维士忌" },
-            ["victor"] = new[] { "维克多", "维克托" },
+            ["whiskey"] = new[] { "威士忌", "维士忌", "whisky", "whis key", "威斯基", "威斯 key" },
+            ["victor"] = new[] { "维克多", "维克托", "维克特", "威克塔", "vic 多", "viktor", "vic tor" },
+            ["delta"] = new[] { "得尔塔", "戴尔塔", "德尔他", "德塔", "del 塔", "del ta" },
+            ["golf"] = new[] { "高夫", "高尔弗", "高尔富", "gulf" },
+            ["hotel"] = new[] { "侯泰尔", "霍泰尔", "荷特尔", "ho tel" },
+            ["india"] = new[] { "因迪亚", "英地亚", "印第亚", "in 迪亚", "in dia" },
+            ["juliet"] = new[] { "朱丽耶", "朱莉叶", "juliett", "juli et" },
+            ["mike"] = new[] { "麦可", "micke", "mikee", "myke", "mic" },
+            ["november"] = new[] { "诺温伯", "诺万博", "诺文波", "nov ember" },
+            ["oscar"] = new[] { "奥斯咖", "奥斯卡尔", "oskar", "os car" },
+            ["quebec"] = new[] { "奎贝克", "魁贝克", "克贝克", "kebec", "que bec" },
+            ["romeo"] = new[] { "罗密奥", "罗米欧", "罗米奥", "rome o", "romeer", "romere", "ro me oh" },
+            ["uniform"] = new[] { "尤尼福", "优尼佛", "优尼福姆", "优尼佛姆", "uni form" },
         };
 
         private static Dictionary<string, string> BuildDigitSyllables()
@@ -282,7 +297,8 @@ namespace MiniAirwaysVoiceMod.Grammar
                         }
                         if (!matchedMulti)
                         {
-                            string py = GetCharPinyin(chunk[i]);
+                            // A homophone such as 事 is not a tens multiplier.
+                            string py = chunk[i] == '十' ? "shi-unit" : GetCharPinyin(chunk[i]);
                             if (!string.IsNullOrEmpty(py))
                                 sb.Append('z').Append(py).Append('/');
                             i++;
@@ -306,9 +322,9 @@ namespace MiniAirwaysVoiceMod.Grammar
         private const string For = @"(?:for|four|4)";
         private const string Runway = @"run[\s-]*way";
         private static readonly Regex FixPhrase = new Regex(
-            $@"(?<![a-z])(direct|proceed|vector)s?{Gap}(?:{To}{Gap})?(destination|way[\s-]*point)", English);
+            $@"(?<![a-z])(?:(direct)(?:s|or|ed)?|(proceed|vector)s?){Gap}(?:{To}{Gap})?(?<target>destination|way[\s-]*point)", English);
         private static readonly Regex HeadingPhrase = new Regex(
-            $@"(?<![a-z])fly{Gap}head(?:ing(?:ing)?)?(?={Gap}{EnglishDigit})", English);
+            $@"(?<![a-z])fly{Gap}(?:head(?:ing(?:ing)?)?|hedding|h[eai]ding|adding)(?={Gap}{EnglishDigit})", English);
         private static readonly Regex RunwayWord = new Regex($@"(?<![a-z]){Runway}", English);
         // Keep both the clearance and action obligatory. An unstressed connector
         // can disappear or turn into a digit only between these two anchors.
@@ -326,8 +342,8 @@ namespace MiniAirwaysVoiceMod.Grammar
             if (text.IndexOf(',') >= 0 || text.IndexOf('，') >= 0)
                 text = SpokenDigitList.Replace(text, m => m.Value.Replace(',', ' ').Replace('，', ' '));
             text = ClearancePhrase.Replace(text, m => m.Groups["land"].Success ? "cleared to land " : "cleared for takeoff ");
-            text = FixPhrase.Replace(text, m => m.Groups[1].Value +
-                (m.Groups[2].Value.StartsWith("way", StringComparison.OrdinalIgnoreCase) ? " to waypoint " : " to destination "));
+            text = FixPhrase.Replace(text, m => m.Groups[1].Value + m.Groups[2].Value +
+                (m.Groups["target"].Value.StartsWith("way", StringComparison.OrdinalIgnoreCase) ? " to waypoint " : " to destination "));
             text = HeadingPhrase.Replace(text, "fly heading ");
             text = RunwayWord.Replace(text, "runway ");
             return JoinedDigits.Replace(text, m => string.Join(" ", m.Groups["word"].Captures.Cast<Capture>().Select(c => c.Value)));
@@ -527,10 +543,6 @@ namespace MiniAirwaysVoiceMod.Grammar
             var lex = new PhoneticLexicon();
             if (waypoints == null) return lex;
 
-            var natoMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var kv in RadioNormalizer.NatoLetters)
-                natoMap[kv.Key] = kv.Value;
-
             var list = waypoints.Where(w => !string.IsNullOrWhiteSpace(w)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
             var rawEntries = new List<(string alias, string canonical)>();
 
@@ -556,7 +568,7 @@ namespace MiniAirwaysVoiceMod.Grammar
                 }
 
                 // If waypoint name is a NATO letter word (e.g. "Whiskey", "Victor"), bind its Chinese aliases
-                if (natoMap.TryGetValue(key, out string letter))
+                if (RadioNormalizer.NatoLetters.TryGetValue(key, out string letter))
                 {
                     int idx = letter[0] - 'A';
                     if (idx >= 0 && idx < 26)

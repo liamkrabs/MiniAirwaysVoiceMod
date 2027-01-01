@@ -22,8 +22,10 @@ namespace MiniAirwaysVoiceMod
         public ConfigEntry<bool> PauseWhileTalking { get; set; }
         public ConfigEntry<bool> AlwaysShowCallsigns { get; set; }
         public ConfigEntry<string> MicrophoneDevice { get; set; }
+        public ConfigEntry<bool> PreventClipping { get; set; }
         public ConfigEntry<string> GitHubReleaseBaseUrl { get; set; }
         public ConfigEntry<bool> NoiseSuppression { get; set; }
+        public ConfigEntry<string> ReadoutPosition { get; set; }
     }
 
     // Legacy identities are accepted only for users upgrading one plugin at a time.
@@ -52,7 +54,7 @@ namespace MiniAirwaysVoiceMod
     {
         public const string PluginGuid = "com.miniairways.voicemod";
         public const string PluginName = "Mini Airways Voice Control Mod";
-        public const string PluginVersion = "1.0.0";
+        public const string PluginVersion = "1.0.17";
 
         internal static ManualLogSource Log;
         internal static VoiceModConfig ModConfig;
@@ -81,7 +83,10 @@ namespace MiniAirwaysVoiceMod
                 BeginnerMode = Config.Bind("Controls", "BeginnerMode", false, "Allow casual/fuzzy phrases (off = strict CAAC MH/T 4014 & FAA 7110.65 phraseology)."),
                 PauseWhileTalking = Config.Bind("Controls", "PauseWhileTalking", false, "Pause gameplay while holding the push-to-talk key."),
                 AlwaysShowCallsigns = Config.Bind("Gameplay", "AlwaysShowCallsigns", true, "Keep aircraft callsigns visible during Voice Mode gameplay."),
+                ReadoutPosition = Config.Bind("Display", "ReadoutPosition", "",
+                    "Drag the grip left of the flight readout. Double-click it to restore automatic placement. Normalized x,y from the top left."),
                 MicrophoneDevice = Config.Bind("Audio", "MicrophoneDevice", "", "Preferred microphone device name (empty for system default)."),
+                PreventClipping = Config.Bind("Audio", "PreventClipping", true, "Keep the microphone connected between presses in Voice Mode. Only offline recognition includes adjacent speech."),
                 NoiseSuppression = Config.Bind("Audio", "NoiseSuppression", false, "Enable offline GTCRN neural speech denoising (recommended for speakers/noisy fans; keep off in quiet rooms)."),
                 GitHubReleaseBaseUrl = Config.Bind("Offline", "GitHubReleaseBaseUrl", LocalSenseVoiceRecognizer.DefaultGitHubReleaseBaseUrl, "Optional GitHub Releases base URL for offline engine/model fallback (replace YOUR_GITHUB_USERNAME/MiniAirwaysVoiceMod when published).")
             };
@@ -102,9 +107,10 @@ namespace MiniAirwaysVoiceMod
             Aprons = new ApronCallsignRegistry();
 
             _harmony = new Harmony(PluginGuid);
+            MiniAirways.Presentation.AircraftLabels.Install();
+            _harmony.PatchAll(typeof(TestFlightTaskPatch));
             _harmony.PatchAll(typeof(TakeoffCallsignPatch));
             _harmony.PatchAll(typeof(FlightCallsignPatch));
-            _harmony.PatchAll(typeof(LandingEndPatch));
             _harmony.PatchAll(typeof(VoiceLandingReadbackPatch));
             _harmony.PatchAll(typeof(MapTutorialOpened));
             _harmony.PatchAll(typeof(DeferNativeOpeningTutorial));
@@ -175,6 +181,7 @@ namespace MiniAirwaysVoiceMod
         private bool _openingReleased;
         internal static bool HoldsMapIntro => VoiceModeState.IsVoiceModeActive && Instance != null &&
             !Instance._openingReleased && !Instance._uiFailed;
+        internal static bool Transmitting => Instance != null && Instance._session?.IsHoldingPtt == true;
         internal static bool BlocksFlightInput => Instance != null && GameCommandExecutor.IsInGameplayScene() &&
             (HoldsMapIntro || Instance._flightUi?.IsGuide == true || Instance._pauseController?.OwnsPause == true ||
              Instance._session?.IsHoldingPtt == true || Input.GetKey(Plugin.ModConfig.PttKey.Value));
@@ -314,6 +321,10 @@ namespace MiniAirwaysVoiceMod
                 _flightUi.WaitForRelease = false;
             }
             if (_wasListeningAllowed && !canListen) _session.InvalidateAll();
+            // Only open the input when the player can actually speak. Re-prime
+            // after the options window, focus loss or a scene change.
+            if (canListen && (!_wasListeningAllowed || _session.Recorder.KeepInputOpen != Plugin.ModConfig.PreventClipping.Value))
+                _session.Recorder.SetPreventClipping(Plugin.ModConfig.PreventClipping.Value);
             if (!canListen || !keyDown) _waitForPttRelease = keyDown;
             // Do not start PTT on the same press as a realism shortcut. An unrelated
             // shortcut during a recording must not discard queued voice commands.
@@ -358,7 +369,10 @@ namespace MiniAirwaysVoiceMod
             _voiceBar.Update(voiceActive && (!guide || _flightUi.CanPractice) && !optionsOpen && !mapTutorial && !upgradeOpen && !ended);
         }
 
-        private void OnApplicationQuit() => VoiceModeState.CancelWarmup();
+        private void OnApplicationQuit()
+        {
+            VoiceModeState.CancelWarmup();
+        }
 
         private void OnDestroy()
         {
@@ -367,6 +381,16 @@ namespace MiniAirwaysVoiceMod
             _flightUi?.Dispose();
             _voiceBar?.Dispose();
             _session?.InvalidateAll();
+        }
+    }
+
+    [HarmonyPatch(typeof(MU919), "SelectTakeoffTask")]
+    internal static class TestFlightTaskPatch
+    {
+        private static void Postfix(MU919 __instance, TakeoffTask __0)
+        {
+            if (VoiceModeState.IsVoiceModeActive && __0 != null && __instance.EventTakeoffTask == __0)
+                Plugin.Aprons.TestFlightTask = __0;
         }
     }
 
@@ -397,8 +421,9 @@ namespace MiniAirwaysVoiceMod
             if (string.IsNullOrEmpty(callsign)) return;
             __state = aircraft =>
             {
+                if (aircraft == null) return;
                 GameCommandExecutor.ApplyCallsignToAircraft(aircraft, callsign);
-                if (aircraft == null || aircraft.takeOffRunway == null) return;
+                if (aircraft.takeOffRunway == null) return;
                 var runway = aircraft.takeOffRunway;
                 bool start = runway.TakeoffStart != null &&
                     (Vector2)aircraft.takeOffStartPoint == (Vector2)runway.TakeoffStart.transform.position;

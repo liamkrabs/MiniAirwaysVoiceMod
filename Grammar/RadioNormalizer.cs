@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Text;
 using System.Text.RegularExpressions;
 
@@ -12,15 +13,37 @@ namespace MiniAirwaysVoiceMod.Grammar
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
         private static readonly Regex BlockedCnRegex = new Regex(
-            @"不|别|勿|取消|等待|等一下|等等|稍等|如果|暂缓|禁止|尚未|暂停|还没|没有|没获|未获|未准|未批准|未允许|申请|可能|复飞|或者|还是|改为|改成|然后|接着",
+            @"不|别|別|勿|取消|撤销|撤銷|等待|等一下|等等|稍等|如果|暂缓|暫緩|禁止|尚未|暂停|暫停|还没|没有|沒有|没获|未获|未准|未批准|未允许|申请|申請|可能|复飞|復飛|或者|还是|還是|改为|改成|然后|然後|接着|绝非|" +
+            @"改口|更正|[纠糾]正|[说說][错錯]|重新?[来來]|我是[说說]|我[说說]的是|改為",
             RegexOptions.Compiled);
 
         private static readonly Regex BlockedEnRegex = new Regex(
-            @"\b(no|not|never|negative|unclear(?:ed)?|notclear\w*|hold|wait|cancel\w*|unable|unless|if|cannot|(?:do|does|did|is|are|was|were|can|could|should|would|wo|has|have)n'?t|request(?:ing)?|disregard|stand\s*by|go\s*around|or|then|correction|incorrect)\b",
+            @"\b(no|not|never|negative|unclear(?:ed)?|notclear\w*|hold|wait|cancel\w*|unable|unless|if|cannot|(?:do|does|did|is|are|was|were|can|could|should|would|wo|has|have)n'?t|request(?:ing)?|disregard|stand\s*by|go\s*around|or|then|correction|incorrect|" +
+            @"sorry|i\s*meant?|scratch(?:ed|ing)?(?:\s*that)?|stretch(?:ed)?\s+(?:that|it)|make\s*that|instead|rather|actually|start\s*over|my\s*mistake|" +
+            // "not" can be transcribed as "knot" in front of a clearance.
+            // Keep it contextual so a custom fix named Knot stays usable.
+            @"nor|knott?(?=[\s,.-]+(?:clear\w*|approved|authori[sz]ed|permitted|fly|land|take\s*off|turn|direct|proceed)\b)|knotclear\w*)\b",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
+        // Apply the same phonetic tolerance to *vetoes* before any positive
+        // map match or acoustic retry. Never infer a clearance from these words.
+        // Use complete, multi-syllable phrases only; a lone bu / qu may be part
+        // of a legitimate call or waypoint.
+        private static readonly Lazy<Regex> SpokenVeto = new Lazy<Regex>(() =>
+            new Regex(PinyinPhonetics.BuildAlternativesPattern(new[] {
+                "暂缓", "但缓", "暂停", "取消", "撤销", "等待", "稍等", "等一下", "禁止",
+                "不要", "不许", "不可", "不准", "不航向", "不飞航向", "别飞", "未批准", "未允许", "复飞", "申请",
+                // A sh/zh confusion in 申请 can produce 真情. Veto the complete
+                // two-syllable request; never merge those initials globally.
+                "真请",
+                "改口", "更正", "纠正", "说错", "重来", "重新来", "我说的是", "我是说"
+            }.Select(VetoSounds))));
+
+        private static string VetoSounds(string words) => PinyinPhonetics.ToSyllableStream(words)
+            .Replace("zzh","zz").Replace("zch","zc").Replace("zsh","zs");
+
         private static readonly Regex QuestionRegex = new Regex(
-            @"[?？]|吗|嘛|能否|是否|可否|\b(can|could|may|should)\s+(we|i|you)\b|\b(?:is|are|am|was|were)\b.{0,48}\bclear(?:ed)?\b",
+            @"[?？]|吗|嘛|能否|是否|可否|\b(can|could|may|should)\s+(we|i|you)\b|\bma\s+we\b|\b(?:is|are|am|was|were)\b.{0,48}\bclear(?:ed)?\b",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
         private static readonly Dictionary<char, char> ZhDigitChars = new Dictionary<char, char>
@@ -114,9 +137,15 @@ namespace MiniAirwaysVoiceMod.Grammar
                 return true;
 
             string raw = text.Normalize(NormalizationForm.FormKC).ToLowerInvariant().Replace('’', '\'');
+            // ASR can join the flight digits to "cancel", "not" or "can we".
+            // Restore that word boundary for vetoes only, never for recognition.
+            raw = Regex.Replace(raw, @"(?<=[0-9])(?=[a-z])", " ");
             if (raw.Contains("[unk]") || raw.Contains("[inaudible]") || raw.Contains("<|nospeech|>") || raw.Contains("听不清"))
                 return true;
             if (BlockedCnRegex.IsMatch(raw))
+                return true;
+            if (raw.Length <= 500 && raw.Any(c => c >= '\u3400' && c <= '\u9fff') &&
+                SpokenVeto.Value.IsMatch(VetoSounds(raw)))
                 return true;
             if (BlockedEnRegex.IsMatch(raw))
                 return true;

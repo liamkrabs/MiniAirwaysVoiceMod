@@ -8,7 +8,9 @@ namespace MiniAirwaysVoiceMod.UI;
 
 internal sealed class RunwayLabels
 {
+    readonly RectTransform reference;
     readonly RectTransform layer;
+    readonly Canvas world;
     const float BadgeHeight = 30f;
     const float Gap = 6f;
     sealed class Badge
@@ -28,25 +30,51 @@ internal sealed class RunwayLabels
     Rect lastPixels, lastRect;
     int runwayCount = -1;
 
-    internal RunwayLabels(Transform canvas)
+    internal RunwayLabels(RectTransform canvas)
     {
-        layer = new GameObject("VoiceRunwayLabels", typeof(RectTransform)).GetComponent<RectTransform>();
-        layer.SetParent(canvas, false);
-        layer.SetAsFirstSibling();
-        layer.anchorMin = Vector2.zero;
-        layer.anchorMax = Vector2.one;
-        layer.offsetMin = layer.offsetMax = Vector2.zero;
+        reference = canvas;
+        // An overlay canvas always draws over aircraft, regardless of sibling
+        // order. Use the runway's world layer for both the plate and the digits.
+        world = new GameObject("VoiceRunwayLabels", typeof(RectTransform), typeof(Canvas)).GetComponent<Canvas>();
+        layer = (RectTransform)world.transform;
+        world.renderMode = RenderMode.WorldSpace;
+        layer.gameObject.SetActive(false);
+    }
+
+    internal void Dispose()
+    {
+        if (layer == null) return;
+        layer.gameObject.SetActive(false);
+        Object.Destroy(layer.gameObject);
+    }
+
+    void AlignToRunway(Camera camera, Runway strip)
+    {
+        var surface = strip.Square != null ? strip.Square.GetComponent<Renderer>() : null;
+        if (surface == null) surface = strip.TakeoffStart;
+        world.worldCamera = camera;
+        world.sortingLayerID = surface != null ? surface.sortingLayerID : SortingLayer.NameToID("Runway");
+        world.sortingOrder = surface != null ? surface.sortingOrder : 0;
+        var center = new Vector3(Screen.width * .5f, Screen.height * .5f,
+            camera.WorldToScreenPoint(surface != null ? surface.transform.position : strip.transform.position).z);
+        var origin = camera.ScreenToWorldPoint(center);
+        var top = camera.ScreenToWorldPoint(center + Vector3.up * (Screen.height * .5f));
+        layer.SetPositionAndRotation(origin, camera.transform.rotation);
+        layer.sizeDelta = reference.rect.size;
+        layer.localScale = Vector3.one * (2f * Vector3.Distance(top, origin) / layer.sizeDelta.y);
     }
 
     internal void Update(bool visible)
     {
+        if (layer == null) return;
+        var camera = visible ? Camera.main : null;
+        visible = camera != null && reference.rect.height > 0f;
         if (layer.gameObject.activeSelf != visible) layer.gameObject.SetActive(visible);
         if (!visible) { lastCamera = null; return; }
-        var camera = Camera.main;
         int total = Runway.Runways?.Count ?? 0;
         bool dirty = camera == null || lastCamera != camera || total != runwayCount ||
             lastView != camera.worldToCameraMatrix || lastProjection != camera.projectionMatrix ||
-            lastPixels != camera.pixelRect || lastCanvas != layer.worldToLocalMatrix || lastRect != layer.rect;
+            lastPixels != camera.pixelRect || lastCanvas != reference.worldToLocalMatrix || lastRect != reference.rect;
         int count = 0;
         if (camera != null && Runway.Runways != null)
         {
@@ -66,8 +94,9 @@ internal sealed class RunwayLabels
         if (!dirty) return;
         lastCamera = camera;
         runwayCount = total;
-        lastCanvas = layer.worldToLocalMatrix;
-        lastRect = layer.rect;
+        lastCanvas = reference.worldToLocalMatrix;
+        lastRect = reference.rect;
+        if (endpoints.Count > 0) AlignToRunway(camera, endpoints[0].Strip);
         if (camera != null)
         {
             lastView = camera.worldToCameraMatrix;

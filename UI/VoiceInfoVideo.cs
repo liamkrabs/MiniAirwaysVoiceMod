@@ -109,8 +109,9 @@ internal sealed class VoiceInfoVideo : MonoBehaviour
             StopMovie();
         }
         activeVideoPath = path;
-        // Media Foundation treats %20 in a file URI as part of the Windows filename.
-        player.url = Application.platform == RuntimePlatform.WindowsPlayer
+        // On both macOS and Windows, Unity can pass the literal "%20" from
+        // a file URI through to the native player for "Mini Airways".
+        player.url = Application.platform == RuntimePlatform.WindowsPlayer || Application.platform == RuntimePlatform.OSXPlayer
             ? Path.GetFullPath(path).Replace('\\', '/') : new Uri(path).AbsoluteUri;
         player.sendFrameReadyEvents = true;
         player.Prepare();

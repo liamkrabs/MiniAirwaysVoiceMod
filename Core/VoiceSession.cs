@@ -69,6 +69,7 @@ namespace MiniAirwaysVoiceMod.Core
             }
             _recorder.Stop(deliverResult: false);
             if (releaseInput) _recorder.CloseInput();
+            else _recorder.ForgetContext();
         }
 
         public void SetPushToTalk(bool pressed, Func<MapVocabulary> captureVocabulary, string language)
@@ -76,6 +77,7 @@ namespace MiniAirwaysVoiceMod.Core
             if (pressed == IsHoldingPtt)
                 return;
 
+            if (pressed) _recorder.FlushTail();
             IsHoldingPtt = pressed;
 
             if (!pressed)
@@ -87,7 +89,7 @@ namespace MiniAirwaysVoiceMod.Core
                     var active = FindNodeLocked(_activeRecordingToken);
                     if (active != null) active.Value.EndedTickMs = StopwatchTimestampMs();
                 }
-                _recorder.Stop(deliverResult: true);
+                _recorder.ReleasePtt();
                 return;
             }
 
@@ -143,7 +145,8 @@ namespace MiniAirwaysVoiceMod.Core
                 RefreshStatusLocked(VoicePhase.Recording, 0, "");
             }
 
-            bool started = _recorder.StartCapture((take, err) => OnAudioFinished(gen, token, profile, vocab, language, take, err), out string startErr);
+            bool started = _recorder.StartPttCapture(profile.Protocol == "local",
+                (take, err) => OnAudioFinished(gen, token, profile, vocab, language, take, err), out string startErr);
             if (!started)
             {
                 lock (_lock)

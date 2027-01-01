@@ -23,6 +23,11 @@ namespace MiniAirwaysVoiceMod.Game
         private static Func<bool> _isEditingInput;
         private static Func<bool> _inputBlocked;
         private static Func<Runway, bool> _isRunwayClosed;
+        private static Func<string, bool> _usesFlightKey;
+        internal delegate string WaypointName(Waypoint point, out bool displayed);
+        internal static WaypointName ReadWaypointName { get; private set; }
+        private static Func<Aircraft, bool> _restrictedLanding, _transit;
+        private static Func<TakeoffTask, bool> _restrictedTakeoff;
         private static FieldInfo _mraHarmonyField;
         private static FieldInfo _mraHarmonyInstalledField;
         private static MethodInfo _mraResetSceneMethod;
@@ -80,8 +85,15 @@ namespace MiniAirwaysVoiceMod.Game
                         if (_notifyVoice != null)
                         {
                             _mraBound = true;
+                            RealisticFlightInput.Bind(asm, api);
                             _isEditingInput = Bind<Func<bool>>(api, "get_IsEditingInput");
                             _inputBlocked = Bind<Func<bool>>(api, "get_IsFlightInputBlocked");
+                            _usesFlightKey = Bind<Func<string, bool>>(api, "UsesFlightKey", typeof(string));
+                            var register = Bind<Action<Func<string>, Func<bool>>>(api, "RegisterVoiceKey", typeof(Func<string>), typeof(Func<bool>));
+                            register?.Invoke(() => Plugin.ModConfig?.PttKey?.Value.ToString(), () => VoiceModController.Transmitting);
+                            ReadWaypointName = Bind<WaypointName>(api, "GetWaypointName", typeof(Waypoint), typeof(bool).MakeByRefType());
+                            _restrictedLanding = Bind<Func<Aircraft, bool>>(api, "CanUseRestrictedLanding", typeof(Aircraft));
+                            _restrictedTakeoff = Bind<Func<TakeoffTask, bool>>(api, "CanUseRestrictedTakeoff", typeof(TakeoffTask));
                             _isRunwayClosed = Bind<Func<Runway, bool>>(api, "IsRunwayClosed", typeof(Runway));
                             Plugin.Log?.LogInfo("MiniRealisticAirways detected: session compatibility enabled.");
                             continue;
@@ -130,7 +142,9 @@ namespace MiniAirwaysVoiceMod.Game
                 else if (!HasBaseMod && BaseModIdentity.Matches(name))
                 {
                     HasBaseMod = true;
+                    CorridorInput.Bind(asm);
                     var api = BaseModIdentity.Api(asm);
+                    _transit = Bind<Func<Aircraft, bool>>(api, "IsTransitAircraft", typeof(Aircraft));
                     _getStopoverCallsign = Bind<Func<TakeoffTask, string>>(api, "GetStopoverCallsign", typeof(TakeoffTask));
                     _handlesVoiceModeRow = Bind<Func<UnityEngine.Transform, bool>>(
                         api, "HandlesVoiceModeRow", typeof(UnityEngine.Transform));
@@ -196,6 +210,11 @@ namespace MiniAirwaysVoiceMod.Game
                 SetRealisticAirwaysPatched(true);
             }
         }
+
+        internal static bool UsesFlightKey(string key) => _usesFlightKey?.Invoke(key) == true;
+        internal static bool IsTransit(Aircraft aircraft) => _transit?.Invoke(aircraft) == true;
+        internal static bool RestrictedLanding(Aircraft aircraft) => _restrictedLanding?.Invoke(aircraft) == true;
+        internal static bool RestrictedTakeoff(TakeoffTask task) => _restrictedTakeoff?.Invoke(task) == true;
 
         internal static bool IsRealisticRunwayClosed(Runway runway) => _isRunwayClosed?.Invoke(runway) == true;
         internal static string StopoverCallsign(TakeoffTask task) => _getStopoverCallsign?.Invoke(task);

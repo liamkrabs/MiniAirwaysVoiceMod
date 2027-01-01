@@ -36,12 +36,56 @@ namespace MiniAirwaysVoiceMod.Core
         private int _framesRead;
         private bool _looping;
         public bool KeepInputOpen { get; private set; }
+        internal bool ProtectEdges { get; private set; }
+        internal const int PaddingMs = 240;
+        private long _earliestFrame;
+        private int _preRoll, _heldFrames, _tailChecked, _quietTail;
+        private float _releasedAt;
+        private float _lowRms, _highRms;
+        private bool _protectTake;
+        private float[] _window;
         public bool HasFrames => _framesRead > 0;
         internal bool InputActive => _input?.Active == true;
+
+        internal void SetPreventClipping(bool enabled)
+        {
+            SetKeepInputOpen(enabled);
+            if (enabled) SetEdgeProtection(true);
+        }
+
         public void SetKeepInputOpen(bool enabled)
         {
             KeepInputOpen = enabled;
+            if (!enabled) SetEdgeProtection(false);
             if (!enabled && !_isRecording) CloseInput();
+        }
+
+        internal void SetEdgeProtection(bool enabled)
+        {
+            ProtectEdges = enabled && KeepInputOpen;
+            if (!ProtectEdges)
+            {
+                _protectTake = false;
+                _preRoll = 0;
+                FlushTail();
+            }
+            // Prime only on an explicit opt-in with permission already granted.
+            // A first cold press still works when the input is not ready yet.
+            else if (_input == null && !_isRecording && MicrophoneAccess.Check() == MicPermission.Authorized &&
+                     StartCapture(null, out _))
+                Stop(false);
+            else if (!_isRecording) ForgetContext();
+        }
+
+        internal void ForgetContext()
+        {
+            if (_input == null) return;
+            try
+            {
+                _earliestFrame = _input.Cursor;
+                if (_earliestFrame < 0) CloseInput();
+            }
+            catch (Exception) { CloseInput(); }
         }
 
         public void CloseInput()
@@ -49,6 +93,8 @@ namespace MiniAirwaysVoiceMod.Core
             var input = _input;
             _input = null;
             _meterSamples = null;
+            _window = null;
+            _earliestFrame = 0;
             input?.Dispose();
         }
 
@@ -65,19 +111,25 @@ namespace MiniAirwaysVoiceMod.Core
         {
             private readonly float[] data;
             private readonly int channels;
+            private readonly int heldStart, heldFrames;
             private readonly string quiet = TooQuiet, silent = SilentInput;
             internal readonly int Rate;
 
             internal Take(float[] data, int channels, int rate)
+                : this(data, channels, rate, 0, data.Length / channels) { }
+
+            internal Take(float[] data, int channels, int rate, int heldStart, int heldFrames)
             {
                 this.data = data;
                 this.channels = channels;
+                this.heldStart = heldStart;
+                this.heldFrames = heldFrames;
                 Rate = rate;
             }
 
             internal float[] Prepare(out float peak, out string error)
             {
-                var speech = AudioSignalProcessor.TrimRecordedSpeech(data, channels, Rate);
+                var speech = AudioSignalProcessor.TrimRecordedSpeech(data, channels, Rate, heldStart, heldFrames);
                 if (speech == null)
                 {
                     peak = 0;
@@ -128,6 +180,17 @@ namespace MiniAirwaysVoiceMod.Core
             }, out error);
         }
 
+        internal bool StartPttCapture(bool offline, Action<Take, string> onCompleted, out string error)
+        {
+            FlushTail();
+            var previous = _input;
+            if (!StartCapture(onCompleted, out error)) return false;
+            _protectTake = offline && ProtectEdges && _looping;
+            if (_protectTake && previous == _input)
+                _preRoll = (int)Math.Min(_input.SampleRate * PaddingMs / 1000, Math.Max(0, _startFrame - _earliestFrame));
+            return true;
+        }
+
         internal bool StartCapture(Action<Take, string> onCompleted, out string error)
         {
             error = null;
@@ -168,7 +231,7 @@ namespace MiniAirwaysVoiceMod.Core
                         return false;
                     }
                 }
-                // Begin at this press, never at the previous release. The buffer is longer than any allowed take.
+                // The press itself is always the origin for the meter and saved samples.
                 long start = _looping ? _input.Cursor : 0;
                 if (reusing && start < 0)
                 {
@@ -178,6 +241,10 @@ namespace MiniAirwaysVoiceMod.Core
                     return false;
                 }
                 _startFrame = Math.Max(0, start);
+                _preRoll = _heldFrames = _tailChecked = _quietTail = 0;
+                _lowRms = float.MaxValue;
+                _highRms = 0;
+                _protectTake = false;
                 _isRecording = true;
                 _startedAt = Time.realtimeSinceStartup;
                 _lastVoiceAt = _startedAt;
@@ -208,13 +275,19 @@ namespace MiniAirwaysVoiceMod.Core
             int pos;
             try
             {
-                if (!_input.Active && (!_isRecording || HasFrames || elapsed >= 5f))
+                if (!_input.Active && (!_isRecording || _heldFrames > 0 || HasFrames || elapsed >= 5f))
                 {
                     FinishWithError(NoSignal);
                     return;
                 }
                 if (!_isRecording) return;
                 pos = ElapsedFrames(_input.Cursor);
+                if (_heldFrames > 0)
+                {
+                    if (pos < _heldFrames + _tailChecked) FinishWithError(NoSignal);
+                    else if (TailComplete(pos)) Stop(true);
+                    return;
+                }
             }
             catch (Exception) { FinishWithError(NoSignal); return; }
             if (elapsed >= MaxSeconds)
@@ -245,6 +318,11 @@ namespace MiniAirwaysVoiceMod.Core
                 return;
             }
             AudioSignalProcessor.LoudestChannel(buf, channels, out float rms);
+            if (_protectTake && delta >= _input.SampleRate / 100)
+            {
+                _lowRms = Math.Min(_lowRms, rms);
+                _highRms = Math.Max(_highRms, rms);
+            }
             _hasSignal |= rms > 0;
             if (!_hasSignal && elapsed >= 5f)
             {
@@ -268,6 +346,73 @@ namespace MiniAirwaysVoiceMod.Core
             _framesRead = pos;
         }
 
+        // Check the two most recent 20 ms windows. A natural release after
+        // silence is synchronous. Stop as soon as the live syllable ends.
+        private bool Voiced(int start, int count)
+        {
+            int length = count * _input.Channels;
+            if (_window == null || _window.Length != length) _window = new float[length];
+            if (!_input.Copy(_window, _startFrame + start)) throw new IOException();
+            int channel = AudioSignalProcessor.LoudestChannel(_window, _input.Channels, out float rms);
+            if (rms < .04f && _highRms > 2 * rms &&
+                AudioSignalProcessor.OnlyLowHum(_window, channel, _input.Channels, _input.SampleRate, rms, count))
+                return false;
+            // A steady input hiss above the absolute gate should not force
+            // the full tail. Only raise the gate after observing clear contrast.
+            float floor = _highRms > _lowRms * 3 ? Math.Min(.012f, _lowRms * 2) : 0;
+            return rms >= Math.Max(floor, AudioSignalProcessor.QuietSpeechRms);
+        }
+
+        internal void ReleasePtt()
+        {
+            if (!_isRecording || _heldFrames > 0) return;
+            if (_protectTake && _input != null)
+            {
+                try
+                {
+                    int held = ElapsedFrames(_input.Cursor);
+                    int window = Math.Max(1, _input.SampleRate / 50);
+                    _releasedAt = Time.realtimeSinceStartup;
+                    if (_input.Active && held > 0 && held >= _framesRead && _releasedAt - _startedAt < MaxSeconds)
+                    {
+                        // Pin the exact key-up cursor before checking the tail.
+                        // A device callback can arrive during either copy.
+                        _heldFrames = held;
+                        if (held >= window * 6 &&
+                            (Voiced(held - window, window) || Voiced(held - 2 * window, window)))
+                        {
+                            CurrentLevel01 = 0;
+                            return;
+                        }
+                        _protectTake = false;
+                    }
+                }
+                catch (Exception) { FinishWithError(NoSignal); return; }
+            }
+            Stop(true);
+        }
+
+        private bool TailComplete(int pos)
+        {
+            int window = Math.Max(1, _input.SampleRate / 50);
+            int limit = _input.SampleRate * PaddingMs / 1000;
+            while (_tailChecked + window <= Math.Min(limit, pos - _heldFrames))
+            {
+                _quietTail = Voiced(_heldFrames + _tailChecked, window) ? 0 : _quietTail + 1;
+                _tailChecked += window;
+                // A fricative can straddle key-up and dip below the gate
+                // for the first 40 ms. One more window separates it from a
+                // completed word. An already quiet release still costs zero.
+                if (_quietTail >= 2 && _tailChecked >= 3 * window) return true;
+            }
+            return pos - _heldFrames >= limit || Time.realtimeSinceStartup - _releasedAt >= PaddingMs / 1000f;
+        }
+
+        internal void FlushTail()
+        {
+            if (_heldFrames > 0) Stop(true);
+        }
+
         public void Stop(bool deliverResult)
         {
             if (!_isRecording)
@@ -280,6 +425,8 @@ namespace MiniAirwaysVoiceMod.Core
 
             float[] data = null;
             int channels = 0, frequency = 0;
+            int held = _heldFrames;
+            _heldFrames = 0;
             string error = null;
             try
             {
@@ -287,21 +434,27 @@ namespace MiniAirwaysVoiceMod.Core
                 {
                     channels = _input.Channels;
                     frequency = _input.SampleRate;
-                    if (Time.realtimeSinceStartup - _startedAt >= MaxSeconds)
+                    if (held == 0 && Time.realtimeSinceStartup - _startedAt >= MaxSeconds)
                         error = TimeoutMessage();
                     else if (_input.Active)
                     {
                         int frames = ElapsedFrames(_input.Cursor);
-                        if (frames >= _framesRead && frames > 0 && channels > 0)
+                        if (held > 0)
                         {
-                            data = new float[frames * channels];
-                            if (!_input.Copy(data, _startFrame))
+                            int extra = !_protectTake ? 0 : _quietTail >= 2 ? _tailChecked : frequency * PaddingMs / 1000;
+                            frames = Math.Min(frames, held + extra);
+                        }
+                        else held = frames;
+                        if (frames >= Math.Max(_framesRead, held) && frames > 0 && channels > 0)
+                        {
+                            data = new float[(frames + _preRoll) * channels];
+                            if (!_input.Copy(data, _startFrame - _preRoll))
                                 error = UI.VoiceModLocalization.TrKey("RecReadFailed");
                         }
-                        else if (_framesRead > 0)
+                        else if (_framesRead > 0 || held > 0)
                             error = NoSignal;
                     }
-                    else if (_framesRead > 0 || Time.realtimeSinceStartup - _startedAt >= 5f)
+                    else if (held > 0 || _framesRead > 0 || Time.realtimeSinceStartup - _startedAt >= 5f)
                         error = NoSignal;
                 }
             }
@@ -312,6 +465,7 @@ namespace MiniAirwaysVoiceMod.Core
             finally
             {
                 if (!KeepInputOpen || !_looping || error != null) CloseInput();
+                else ForgetContext();
             }
             if (!deliverResult || cb == null) return;
             if (error != null || data == null)
@@ -322,7 +476,7 @@ namespace MiniAirwaysVoiceMod.Core
                 cb(null, error ?? noFrames);
                 return;
             }
-            cb(new Take(data, channels, frequency), null);
+            cb(new Take(data, channels, frequency, _preRoll, held), null);
         }
 
         private void FinishWithError(string message)
@@ -359,7 +513,19 @@ namespace MiniAirwaysVoiceMod.Core
             public int Channels => _clip.channels;
             public int SampleRate => _clip.frequency;
             public int Capacity => _clip.samples;
-            public long Cursor => Microphone.GetPosition(_device);
+            private int _lastPosition;
+            private long _base;
+            public long Cursor
+            {
+                get
+                {
+                    int position = Microphone.GetPosition(_device);
+                    if (position < 0) return -1;
+                    if (position < _lastPosition) _base += Capacity;
+                    _lastPosition = position;
+                    return _base + position;
+                }
+            }
             public bool Active => Microphone.IsRecording(_device);
             public bool Copy(float[] samples, long start) => _clip.GetData(samples, (int)(start % Capacity));
             public void Dispose()

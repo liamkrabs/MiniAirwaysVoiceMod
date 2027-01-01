@@ -18,6 +18,9 @@ namespace MiniAirwaysVoiceMod.Grammar
         public string ColorName { get; set; }
         public bool CanReceiveCommand { get; set; } = true;
         public bool IsInbound { get; set; }
+        internal bool Rolling { get; set; }
+        internal bool? CanAdjustAltitude { get; set; }
+        internal bool? CanAdjustSpeed { get; set; }
     }
 
     public sealed class RunwaySpatialInfo
@@ -27,13 +30,32 @@ namespace MiniAirwaysVoiceMod.Grammar
         public float ScreenY { get; set; }
         public bool CanTakeoff { get; set; }
         public bool CanLand { get; set; }
+        internal bool RestrictedLanding { get; set; }
+        internal bool RestrictedTakeoff { get; set; }
     }
 
     public class MapVocabulary
     {
         public string Language { get; set; } = "zh-CN";
         internal AirportRadio Airport { get; set; }
+        // Snapshot the eligible subjects, not the entire live aircraft graph.
+        internal readonly HashSet<string> LandingExceptions = new(StringComparer.OrdinalIgnoreCase);
+        internal readonly HashSet<string> TakeoffExceptions = new(StringComparer.OrdinalIgnoreCase);
+
+        internal bool CanUse(RunwaySpatialInfo end, bool takeoff, string callsign) => takeoff
+            ? end.CanTakeoff && (!end.RestrictedTakeoff || TakeoffExceptions.Contains(callsign))
+            : end.CanLand && (!end.RestrictedLanding || LandingExceptions.Contains(callsign));
         internal bool HasTrafficState { get; set; }
+        // A recording may name a live supporter even outside this airport's
+        // airline list. Never infer that exception from the shape of a callsign.
+        internal readonly HashSet<string> SupporterCallsigns = new(StringComparer.OrdinalIgnoreCase);
+
+        internal bool HasUniqueSupporter(string id) =>
+            HasTrafficState && SupporterCallsigns.Contains(id) &&
+            ActiveAircraftCallsigns.Count(c => string.Equals(c, id, StringComparison.OrdinalIgnoreCase)) == 1 &&
+            !ApronSlots.Any(s => string.Equals(s.Callsign, id, StringComparison.OrdinalIgnoreCase));
+        internal bool HasFlightAdjustments { get; set; }
+        internal readonly List<int> CorridorIds = new();
         internal bool LockPracticeLanguage { get; set; }
         internal bool EnglishOnly => Airport?.EnglishOnly == true;
         internal bool SingleLanguage => EnglishOnly || LockPracticeLanguage;
@@ -144,10 +166,13 @@ namespace MiniAirwaysVoiceMod.Grammar
         /// <summary>
         /// Resolves spatial runway descriptions in Beginner Mode (e.g. "left" / "左边" / "right" / "右边" / "top" / "bottom").
         /// </summary>
-        public string ResolveSpatialRunway(string directionHint, bool forTakeoff)
+        public string ResolveSpatialRunway(string directionHint, bool forTakeoff) =>
+            ResolveSpatialRunway(directionHint, forTakeoff, null);
+
+        internal string ResolveSpatialRunway(string directionHint, bool forTakeoff, string callsign)
         {
             var candidates = RunwaySpatials
-                .Where(r => forTakeoff ? r.CanTakeoff : r.CanLand)
+                .Where(r => CanUse(r, forTakeoff, callsign))
                 .ToList();
 
             // Fallback to RunwayNames when spatial coordinates aren't populated (e.g. offline tests)
@@ -240,12 +265,20 @@ namespace MiniAirwaysVoiceMod.Grammar
     // complete spoken words, with a second word only once the pool is full.
     internal static class VoicePointNames
     {
+        internal static IEnumerable<string> StandardNames => Names;
+
         static readonly string[] Names = {
             "Tango", "Victor", "Echo", "Lima", "Alpha", "Bravo", "Delta", "Oscar",
             "Kilo", "Mike", "Sierra", "Romeo", "Whiskey", "Charlie", "Hotel", "Zulu",
             "Golf", "India", "Papa", "November", "Yankee", "Uniform", "Foxtrot", "Quebec",
             "Juliet", "Xray", "Lindy", "Saber", "Vocal", "Nomad"
         };
+
+        // A clearly named but absent standard fix must not be redirected to
+        // a similarly spelled custom point on the current map.
+        static readonly Lazy<PhoneticLexicon> Standard =
+            new Lazy<PhoneticLexicon>(() => PinyinPhonetics.BuildWaypointLexicon(Names));
+        internal static bool KnownAlias(string syllables) => Standard.Value.ContainsKeyOrAmbiguous(syllables);
 
         internal static string Allocate(HashSet<string> reserved)
         {

@@ -90,6 +90,24 @@ namespace MiniAirwaysVoiceMod.Core
 
             if (profile != null && profile.Protocol == "local")
             {
+                if (profile.Model == OfflineFile.Whisper && vocab != null && activeLang.StartsWith("zh", StringComparison.OrdinalIgnoreCase) &&
+                    first.RejectionReason == VoiceRejectionReason.Callsign && CommandParser.ConfirmFlightSound(first.Message, vocab))
+                {
+                    try
+                    {
+                        // A single slower pass, only for a doubtful callsign.
+                        var replay = RecognizeOnce(profile, null, speech, sampleRate * 95 / 100, activeLang, vocab, null);
+                        if (replay.Accepted && !CommandParser.ConfirmFlightSound(first.Message, vocab, replay.Message))
+                            return VoiceCommandResult.RepeatFlight(first.Message);
+                        if (replay.Accepted && CommandParser.ExactSceneSubject(replay.Message, replay.Aircraft, vocab))
+                        {
+                            replay.Message = first.Message;
+                            return replay;
+                        }
+                    }
+                    catch (VoiceException) { }
+                    return first;
+                }
                 if (profile.Model == OfflineFile.SenseVoice && vocab != null &&
                     activeLang.StartsWith("en", StringComparison.OrdinalIgnoreCase) && first.RejectionReason == VoiceRejectionReason.Callsign &&
                     !RadioNormalizer.IsBlocked(first.Message, isStatus: false) && !CommandParser.HasRecognizedFlight(first.Message, vocab))
@@ -97,8 +115,8 @@ namespace MiniAirwaysVoiceMod.Core
                     try
                     {
                         var replay = RecognizeOnce(profile, null, speech, sampleRate * 96 / 100, activeLang, vocab, null);
-                        if (replay.Accepted && SameEnglishInstruction(first.Message, replay.Message) &&
-                            CommandParser.ExactSceneSubject(replay.Message, replay.Aircraft, vocab)) return replay;
+                        if (replay.Accepted || CommandParser.HasRecognizedFlight(replay.Message, vocab))
+                            return CheckEnglishRetry(first, replay, vocab);
                     }
                     catch (VoiceException) { }
                     // On a bilingual map the other radio language is still available.
@@ -120,102 +138,281 @@ namespace MiniAirwaysVoiceMod.Core
                 // Never replace a recognized Chinese instruction with a different
                 // full-sentence interpretation after the target failed validation.
                 if (vocab?.SingleLanguage == true || first.WaypointSlot.HasValue ||
-                    first.RejectionReason == VoiceRejectionReason.Runway) return first;
+                    first.RejectionReason == VoiceRejectionReason.Runway ||
+                    first.RejectionReason == VoiceRejectionReason.Unrecognized && CommandParser.HasHeadingCue(first.Message) ||
+                    activeLang.StartsWith("zh", StringComparison.OrdinalIgnoreCase) && HasMandarinInstruction(first.Message))
+                    return first;
+                if (activeLang.StartsWith("en", StringComparison.OrdinalIgnoreCase) &&
+                    Regex.IsMatch(first.Message ?? "", @"\b(?:runway|flyheading|heading|cleared|direct|proceed|takeoff)\b",
+                        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)) return first;
                 string altLang = activeLang.StartsWith("en", StringComparison.OrdinalIgnoreCase) ? "zh-CN" : "en-US";
                 try
                 {
                     var second = RecognizeOnce(profile, wavBytes, speech, sampleRate, activeLang, vocab, altLang);
-                    if (second.Accepted) return second;
+                    if (second.Accepted) return CheckLanguageRetry(first, second, vocab);
                 }
                 catch (VoiceException) { /* Keep the original rejection when the supplementary check is unavailable. */ }
             }
             return first;
         }
 
-        // A second acoustic pass may clarify an unknown airline in either mode.
-        // The remainder must agree word for word, including flight and target digits.
-        internal static bool SameEnglishInstruction(string original, string replay)
+        // Preserve bilingual English commands even on a Chinese map. Once
+        // Mandarin action words are clear, changing language cannot repair the
+        // missing part without risking a completely different command.
+        internal static bool HasMandarinInstruction(string text) => !string.IsNullOrEmpty(text) &&
+            Regex.IsMatch(text, @"(?:航向|横向|行向|航巷|航项|可以起飞|可以降落|可以着陆|跑[道到]|直飞|飞航点|飞往|报告状态)");
+
+        static readonly Regex SpokenDigit = new Regex(
+            @"(?<![a-z])(?:zero|oh|one|two|three|four|five|six|seven|eight|niner?)(?![a-z])",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+        // The carrier can be clipped and attached to the number ("Flye274").
+        // Isolate the number before comparing the rest. A heading or a runway
+        // must never supply a missing flight digit. Keep leading zeroes.
+        static readonly Regex RetryFlight = new Regex(
+            @"^(?<air>[a-z][a-z.-]{1,31})(?<qualifier>(?:\s+[a-z.-]+){0,3})[\s-]*" +
+            @"(?<number>[0-9](?:[\s-]*[0-9]){2,3})(?<body>[\s,.-]*[a-z].*)$",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+        static Match EnglishFields(string text)
         {
-            string Tail(string text)
-            {
-                int space = text.IndexOf(' ');
-                if (space < 2) return "";
-                return Regex.Replace(text.Substring(space).Trim(), @"\bniner\b", "nine", RegexOptions.IgnoreCase);
-            }
-            if (string.IsNullOrWhiteSpace(original) || string.IsNullOrWhiteSpace(replay)) return false;
-            // English "eight" can leave only its vowel attached to digits.
-            // A fresh decode must supply the 8 and preserve the entire rest.
-            var vowel = Regex.Match(original, @"^([a-z][a-z -]*?)\s+a([0-9]{2,4})(\s+.+)$", RegexOptions.IgnoreCase);
-            if (vowel.Success)
-            {
-                string digits = vowel.Groups[2].Value;
-                string expected = vowel.Groups[1].Value + " " + (digits.StartsWith("8") ? digits : "8" + digits) + vowel.Groups[3].Value;
-                return PinyinPhonetics.BuildUtterance(expected) == PinyinPhonetics.BuildUtterance(replay);
-            }
-            string first = Tail(original);
-            return first.Length > 0 && char.ToUpperInvariant(original[0]) == char.ToUpperInvariant(replay[0]) &&
-                PinyinPhonetics.BuildUtterance(first) == PinyinPhonetics.BuildUtterance(Tail(replay));
+            // Do not normalize prepositions ("to"/"for") or alternatives ("or").
+            string normalized = SpokenDigit.Replace(text.Trim(), word =>
+                PinyinPhonetics.DigitSyllables["w" + word.Value.ToLowerInvariant() + "/"]);
+            return RetryFlight.Match(normalized);
         }
 
-        static readonly Regex RunwayRetry = new Regex(@"^(?<prefix>.+跑[道到][零洞幺一二两三四五六七拐八九0-9]{2})[六幺一61][。.]?$");
+        internal static bool SameEnglishInstruction(string original, string replay)
+        {
+            if (string.IsNullOrWhiteSpace(original) || string.IsNullOrWhiteSpace(replay) ||
+                original.Length > 500 || replay.Length > 500) return false;
+            var a = EnglishFields(original);
+            var b = EnglishFields(replay);
+            if (!a.Success || !b.Success) return false;
+            string Field(Match m, string name) => PinyinPhonetics.BuildUtterance(m.Groups[name].Value);
+            return char.ToUpperInvariant(a.Value[0]) == char.ToUpperInvariant(b.Value[0]) &&
+                Field(a,"qualifier") == Field(b,"qualifier") &&
+                Regex.Replace(a.Groups["number"].Value, @"\D", "") == Regex.Replace(b.Groups["number"].Value, @"\D", "") &&
+                Field(a,"body") == Field(b,"body");
+        }
+
+        internal static VoiceCommandResult CheckEnglishRetry(VoiceCommandResult first, VoiceCommandResult replay, MapVocabulary map)
+        {
+            // A disagreement is terminal, even on a bilingual map. Do not give
+            // another decoder a chance to replace a rejected flight.
+            if (!replay.Accepted || !SameEnglishInstruction(first.Message, replay.Message) ||
+                !CommandParser.ExactSceneSubject(replay.Message, replay.Aircraft, map))
+                return VoiceCommandResult.RepeatFlight(first.Message);
+            replay.Message = first.Message;
+            return replay;
+        }
+
+        internal static VoiceCommandResult CheckLanguageRetry(VoiceCommandResult first, VoiceCommandResult second, MapVocabulary map)
+        {
+            // Changing decoder language can clarify a command, not its subject.
+            if (map == null || !second.Accepted ||
+                !CommandParser.ExactSceneSubject(first.Message, second.Aircraft, map) ||
+                !CommandParser.ExactSceneSubject(second.Message, second.Aircraft, map))
+                return VoiceCommandResult.RepeatFlight(first.Message);
+            return second;
+        }
+
+        static readonly Regex RunwayRetry = new Regex(@"^(?<prefix>.+跑[道到][零洞幺一二两三四五六七拐八九0-9]{2})(?<end>[六幺腰一我走61])[。.]?$");
         internal static bool ConsistentRetry(VoiceCommandResult first, VoiceCommandResult second)
         {
             var retry = RunwayRetry.Match(first.Message);
             if (!retry.Success || !second.Accepted || first.RejectionReason != VoiceRejectionReason.Runway) return false;
             string prefix = retry.Groups["prefix"].Value;
-            return second.Message.StartsWith(prefix, StringComparison.Ordinal) &&
-                (second.Kind == VoiceCommandKind.Takeoff || second.Kind == VoiceCommandKind.Land) &&
-                Regex.IsMatch(second.Message.Substring(prefix.Length), @"^[左右][。.]?$");
+            if (!second.Message.StartsWith(prefix, StringComparison.Ordinal) ||
+                (second.Kind != VoiceCommandKind.Takeoff && second.Kind != VoiceCommandKind.Land) ||
+                !Regex.IsMatch(second.Message.Substring(prefix.Length), @"^[左右][。.]?$")) return false;
+            // A slower decode may confirm a clipped ending, never send it to
+            // the opposite strip (including when the original side is closed).
+            string hint = MapSpeech.RunwaySideHint(PinyinPhonetics.ToSyllableStream(retry.Groups["end"].Value));
+            string side = second.Message[prefix.Length] == '左' ? "L" : "R";
+            return (hint == null || side == hint) && second.Runway?.EndsWith(side, StringComparison.OrdinalIgnoreCase) == true;
         }
 
         // Align the recognized prefix with the original SenseVoice tokens. This
         // also works when the decoder emitted no tokens at all for the final fix.
-        internal static float[] CutTarget(float[] samples, int rate, string prefix, string[] tokens, float[] times, double offset = .12)
+        internal static double? TargetTime(string prefix, string[] tokens, float[] times)
+            => LocateCue(prefix, "", tokens, times, out _);
+
+        // Pass exactly the recognized action pieces to the acoustic aligner.
+        // Neither a flight digit nor a piece crossing the name boundary is an anchor.
+        private static double? LocateCue(string prefix, string action, string[] tokens, float[] times, out string[] pieces)
         {
-            if (tokens == null || times == null || tokens.Length != times.Length || rate <= 0) return null;
+            pieces = null;
+            if (tokens == null || times == null || tokens.Length != times.Length) return null;
             string wanted = RadioNormalizer.CompactAliasKey(prefix);
+            int cut = wanted.Length - RadioNormalizer.CompactAliasKey(action).Length;
+            var anchor = new List<string>();
             int matched = 0;
             for (int i = 0; i < tokens.Length; i++)
             {
                 string token = RadioNormalizer.CompactAliasKey(tokens[i]);
                 if (token.Length == 0) continue;
                 if (string.CompareOrdinal(wanted, matched, token, 0, token.Length) != 0) return null;
+                if (matched == cut || anchor.Count > 0) anchor.Add(tokens[i]);
                 matched += token.Length;
                 if (matched != wanted.Length) continue;
-                // Timestamps mark token starts. Keep a small amount of context
-                // after the last Mandarin syllable and pad the isolated word.
-                if (!(times[i] >= 0 && times[i] < samples.Length / (float)rate)) return null;
-                int start = (int)((times[i] + offset) * rate);
-                if (samples.Length - start < rate / 5 || samples.Length - start > 3 * rate) return null;
-                int length = samples.Length - start;
-                var tail = new float[length + rate / 5];
-                Array.Copy(samples, start, tail, rate / 8, length);
-                return tail;
+                if (anchor.Count > 0 && anchor.Count <= 10) pieces = anchor.ToArray();
+                return times[i];
             }
             return null;
+        }
+
+        internal static float[] CutTarget(float[] samples, int rate, string prefix, string[] tokens, float[] times, double offset = .12)
+        {
+            double cue = TargetTime(prefix, tokens, times) ?? -1;
+            if (rate <= 0 || !(cue >= 0 && cue < samples.Length / (double)rate)) return null;
+            int start = (int)((cue + offset) * rate);
+            int length = samples.Length - start;
+            if (start < 0 || length < rate / 5 || length > 3 * rate) return null;
+            var tail = new float[length + rate / 5];
+            Array.Copy(samples, start, tail, rate / 8, length);
+            return tail;
+        }
+
+        // The last token may still contain the final Mandarin vowel. Require
+        // additional voiced audio well beyond it, even when ASR emitted no name.
+        internal static bool HasSpokenTail(float[] speech, int rate, double cue)
+        {
+            if (rate < 8000 || rate > 96000 || !(cue >= 0 && cue < speech.Length / (double)rate)) return false;
+            int start = (int)((cue + .30) * rate), step = rate / 50;
+            if (speech.Length - start < step * 5 || speech.Length - start > 3 * rate) return false;
+            int voiced = 0;
+            for (int i = start; i + step <= speech.Length; i += step)
+                if (AudioSignalProcessor.ChannelRms(speech, i, step, 1) >= AudioSignalProcessor.QuietSpeechRms &&
+                    ++voiced >= 5) return true;
+            return false;
         }
 
         private static VoiceCommandResult ReadFix(VoiceCommandResult first, MapVocabulary vocab, float[] speech,
             int rate, string[] tokens, float[] times)
         {
             var slot = first.WaypointSlot.Value;
-            // The full utterance supplies the aircraft and action. Both cuts
-            // of the isolated name go to English, never to the Mandarin decoder.
+            string originalName = first.Message.StartsWith(slot.prefix, StringComparison.OrdinalIgnoreCase)
+                ? first.Message.Substring(slot.prefix.Length).Trim() : "";
+            if (first.Accepted && first.Message.StartsWith(slot.prefix, StringComparison.OrdinalIgnoreCase) &&
+                RadioNormalizer.CompactAliasKey(originalName) ==
+                RadioNormalizer.CompactAliasKey(first.Waypoint)) return first;
+
+            double cue = LocateCue(slot.prefix, CommandParser.ChineseDirect.Match(slot.prefix).Value,
+                tokens, times, out var action) ?? -1;
+            bool voiced = HasSpokenTail(speech, rate, cue);
+            if (!first.Accepted && !voiced && originalName.Length == 0) return first;
+            bool usedContext = false;
+            bool clippedOnset = false;
+            string pending = null;
+            if (!first.Accepted && first.RejectionReason == VoiceRejectionReason.Unrecognized &&
+                !vocab.LockPracticeLanguage && vocab.HasTrafficState &&
+                !RadioNormalizer.IsBlocked(first.Message, false) && voiced &&
+                MapSpeech.Eligible(vocab, slot.kind).Contains(slot.aircraft, StringComparer.OrdinalIgnoreCase))
+            {
+                // Keep the complete utterance as context. The first decoder
+                // supplies a timing prior, not a fixed start for the name.
+                int start = (int)Math.Round(cue / SenseVoiceFeatures.SecondsPerFrame) + 2;
+                string name = LocalSenseVoiceRecognizer.Instance.VerifyFix(speech, rate, start, vocab, out var replay, out pending, action);
+                usedContext = replay.Length > 0;
+                if (replay.Length > 0 && RadioNormalizer.IsBlocked(replay, false)) return first;
+                if (name != null && usedContext)
+                {
+                    if (CommandParser.ConsistentFix(originalName, name, replay))
+                    {
+                        var resolved = CommandParser.CompleteWaypoint(first, name, vocab);
+                        if (resolved.Accepted) return resolved;
+                    }
+                    else if (Regex.IsMatch(originalName, @"^[a-zA-Z]{2}$"))
+                    {
+                        // A very short fragment may be missing the start.
+                        // Require both a second score and a recognizable name.
+                        pending = name;
+                        clippedOnset = true;
+                    }
+                }
+            }
+            string latin = Regex.Replace(originalName.ToLowerInvariant(), "[^a-z]", "");
+            bool mixed = latin.Length > 0 && originalName.Any(c => c >= '\u3400' && c <= '\u9fff');
+            // At most two supplementary inferences. A contextual replay
+            // replaces one of the two historical English cuts.
             VoiceCommandResult Listen(double offset)
             {
                 var tail = CutTarget(speech, rate, slot.prefix, tokens, times, offset);
                 if (tail == null) return first;
                 try
                 {
-                    var heard = LocalSenseVoiceRecognizer.Instance.DecodeEnglishWaypoint(tail, rate);
-                    return CommandParser.CompleteWaypoint(first, heard, vocab);
+                    string heard, confirmed = null;
+                    if (usedContext && (pending != null || mixed))
+                    {
+                        string name = LocalSenseVoiceRecognizer.Instance.VerifyFix(tail, rate, 0, vocab, out heard, out var weak);
+                        if (pending != null && pending == (name ?? weak)) confirmed = pending;
+                        // A Mandarin syllable can absorb the first English
+                        // consonant. Keep the earlier cut only with independent
+                        // letter evidence from both readings.
+                        else if (pending == null && name != null && latin.Length >= 2 &&
+                            name.IndexOf(latin, StringComparison.OrdinalIgnoreCase) >= 0 && heard.Length >= 3 &&
+                            char.ToLowerInvariant(name[0]) == char.ToLowerInvariant(heard[0])) confirmed = name;
+                    }
+                    else heard = LocalSenseVoiceRecognizer.Instance.DecodeEnglishWaypoint(tail, rate);
+                    if (heard.Length > 0 && RadioNormalizer.IsBlocked(heard, false)) return first;
+                    var candidate = CommandParser.CompleteWaypoint(first, clippedOnset ? heard : (confirmed ?? heard), vocab);
+                    if (pending != null && candidate.Accepted && !string.Equals(candidate.Waypoint, pending,
+                        StringComparison.OrdinalIgnoreCase)) return first;
+                    if (clippedOnset) return confirmed != null ? candidate : first;
+                    return !candidate.Accepted || CommandParser.ConsistentFix(originalName, candidate.Waypoint, heard)
+                        ? candidate : first;
                 }
                 catch (VoiceException) { return first; }
             }
+            double later = mixed ? .24 : .20;
+            if (usedContext) return Listen(originalName.Length == 0 || clippedOnset || mixed && latin.Length < 3 ? .08 : later);
             var result = Listen(.08);
             // A failed English pass may return the already accepted phonetic
             // match. Use identity, not Accepted, to decide whether to retry.
-            return ReferenceEquals(result, first) ? Listen(.20) : result;
+            return ReferenceEquals(result, first) ? Listen(later) : result;
+        }
+
+        // Restrict a local second pass to a complete flight and one English
+        // route word. No missing subject, choice, multiple fixes or digit guess.
+        static readonly Regex EnglishFix = new Regex(
+            @"^(?<call>[a-z][a-z .-]{1,28}?\s*[0-9]{2,4})(?:(?<=9)e?r)?\s+(?<verb>director(?:\s+to)?|direct(?:\s+to)?|proceed\s+to|vector(?:ctor)?\s+to)(?:\s+(?<via>way\s*point|destination))?\s+(?<word>[a-z]{2,14})[.!]?$",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+        internal static VoiceCommandResult ReadEnglishFix(VoiceCommandResult first, MapVocabulary map,
+            float[] speech, int rate, string[] tokens, float[] times)
+        {
+            if (first.Accepted || first.RejectionReason != VoiceRejectionReason.Unrecognized ||
+                map == null || map.LockPracticeLanguage || !map.HasTrafficState || map.NamedWaypoints.Count == 0 ||
+                RadioNormalizer.IsBlocked(first.Message, false)) return first;
+            var m = EnglishFix.Match(first.Message);
+            if (!m.Success) return first;
+            string word = m.Groups["word"].Value;
+            if (Regex.IsMatch(word, @"^(to|waypoint|destination|runway|please|over)$", RegexOptions.IgnoreCase))
+                return first;
+            string prefix = first.Message.Substring(0, m.Groups["word"].Index).TrimEnd();
+            double cue = LocateCue(prefix, prefix.Substring(m.Groups["verb"].Index), tokens, times, out var action) ?? -1;
+            if (!HasSpokenTail(speech, rate, cue)) return first;
+            bool waypoint = m.Groups["via"].Value.StartsWith("way", StringComparison.OrdinalIgnoreCase);
+            var kind = waypoint ? VoiceCommandKind.Waypoint : VoiceCommandKind.Destination;
+            string call = m.Groups["call"].Value;
+            string verb = m.Groups["verb"].Value;
+            if (verb.StartsWith("director", StringComparison.OrdinalIgnoreCase)) verb = "direct to";
+            if (verb.StartsWith("vectorctor", StringComparison.OrdinalIgnoreCase)) verb = "vector to";
+            string command = call + " " + verb + (waypoint ? " waypoint" : m.Groups["via"].Success ? " destination" : "");
+            var exact = map.NamedWaypoints.FirstOrDefault(n => string.Equals(n, word, StringComparison.OrdinalIgnoreCase));
+            if (exact == null && VoicePointNames.KnownAlias(PinyinPhonetics.ToSyllableStream(word))) return first;
+            int start = (int)Math.Round(cue / SenseVoiceFeatures.SecondsPerFrame) + 2;
+            string name = LocalSenseVoiceRecognizer.Instance.VerifyFix(speech, rate, start, map, out var replay, out _, action);
+            if (name == null || RadioNormalizer.IsBlocked(replay, false) ||
+                (exact != null && name != exact) || char.ToLowerInvariant(word[0]) != char.ToLowerInvariant(name[0])) return first;
+            var result = CommandParser.ParseTranscript(command + " " + name, map);
+            if (!result.Accepted || result.Kind != kind || result.Waypoint != name ||
+                !CommandParser.ExactSceneSubject(first.Message, result.Aircraft, map) ||
+                !MapSpeech.Eligible(map, kind).Contains(result.Aircraft, StringComparer.OrdinalIgnoreCase)) return first;
+            result.Message = first.Message;
+            result.WaypointSlot = (result.Aircraft, kind, command);
+            return result;
         }
 
         private VoiceCommandResult RecognizeOnce(VoiceProfile profile, byte[] wavBytes, float[] speech, int sampleRate, string language, MapVocabulary vocab, string alternateLanguageOverride)
@@ -230,14 +427,48 @@ namespace MiniAirwaysVoiceMod.Core
                 string localText = LocalSenseVoiceRecognizer.Instance.DecodePcm(speech, sampleRate, language,
                     alternateLanguageOverride, keepSpokenWords: true, profile.Model, out var tokens, out var times);
                 LastRoute = "local";
+                var rejected = CommandParser.CheckSpokenFlight(localText, vocab);
+                if (rejected != null) return rejected;
+                bool chinese = alternateLanguageOverride == null && profile.Model == OfflineFile.SenseVoice &&
+                    language.StartsWith("zh", StringComparison.OrdinalIgnoreCase) && vocab?.EnglishOnly == false;
+                MandarinEvidence evidence = null;
+                bool checkedEvidence = false;
+                MandarinEvidence Listen()
+                {
+                    if (!checkedEvidence)
+                    {
+                        checkedEvidence = true;
+                        evidence = LocalSenseVoiceRecognizer.Instance.VerifyMandarin(speech, sampleRate);
+                    }
+                    return evidence;
+                }
                 RadioAudio audio = null;
                 if (alternateLanguageOverride == null && profile.Model == OfflineFile.SenseVoice)
-                    audio = new RadioAudio(speech, sampleRate, tokens, times, clip =>
-                        LocalSenseVoiceRecognizer.Instance.DecodePcm(clip, sampleRate, language, null, true, profile.Model));
+                    audio = new RadioAudio(speech, sampleRate, tokens, times,
+                        clip => LocalSenseVoiceRecognizer.Instance.DecodePcm(clip, sampleRate, language, null, true, profile.Model),
+                        clip => LocalSenseVoiceRecognizer.Instance.DecodePcm(clip, sampleRate * 92 / 100, language, null, true, profile.Model),
+                        chinese ? Listen : null);
+                // In the Mandarin pass a missing English name can legitimately
+                // follow the last token. Its own verifier handles that case.
+                if (audio != null && language.StartsWith("en", StringComparison.OrdinalIgnoreCase) &&
+                    audio.HasUntranscribedEnding())
+                    return new VoiceCommandResult { Message = localText, RejectionReason = VoiceRejectionReason.Unsupported };
                 var parsed = CommandParser.ParseLocalTranscript(localText, vocab, alternateLanguageOverride ?? language, audio);
+                if (chinese && !parsed.Accepted)
+                    parsed = MandarinRepair.Recover(parsed, vocab, Listen);
+                // Retain the spoken bearing through recognition and replay.
+                // The game snaps the pointer only when it receives the command.
+                if (parsed.Accepted && parsed.Kind == VoiceCommandKind.Heading &&
+                    (!int.TryParse(parsed.Heading, out int degrees) || !CommandChecks.IsAllowedHeading(degrees)))
+                    return new VoiceCommandResult { Message = localText, RejectionReason = VoiceRejectionReason.HeadingStep };
                 if (parsed.WaypointSlot.HasValue && alternateLanguageOverride == null && profile.Model == OfflineFile.SenseVoice &&
                     language.StartsWith("zh", StringComparison.OrdinalIgnoreCase) && !vocab.EnglishOnly)
                     return ReadFix(parsed, vocab, speech, sampleRate, tokens, times);
+                if (alternateLanguageOverride == null && profile.Model == OfflineFile.SenseVoice &&
+                    language.StartsWith("en", StringComparison.OrdinalIgnoreCase))
+                {
+                    return ReadEnglishFix(parsed, vocab, speech, sampleRate, tokens, times);
+                }
                 return parsed;
             }
 
@@ -291,7 +522,7 @@ namespace MiniAirwaysVoiceMod.Core
                                             CommandParser.BuildRadioHint(vocab, language);
                             text = RequireText(AudioPrompt(profile, model, wavBytes, prompt, useSchema: false, stream: streamingAsr), 500);
                         }
-                        result = CommandParser.ParseTranscript(text, vocab);
+                        result = CommandParser.CheckSpokenFlight(text, vocab) ?? CommandParser.ParseTranscript(text, vocab);
                     }
                     else
                     {
@@ -487,6 +718,11 @@ namespace MiniAirwaysVoiceMod.Core
                     return zh ? $"{r.Aircraft} 着陆 {r.Runway}" : $"{r.Aircraft} Land {r.Runway}";
                 case VoiceCommandKind.Heading:
                     return zh ? $"{r.Aircraft} 航向 {r.Heading}" : $"{r.Aircraft} HDG {r.Heading}";
+                case VoiceCommandKind.Climb: return r.Aircraft + (zh ? " 爬升" : " climb");
+                case VoiceCommandKind.Descend: return r.Aircraft + (zh ? " 下降" : " descend");
+                case VoiceCommandKind.SpeedUp: return r.Aircraft + (zh ? " 加速" : " speed up");
+                case VoiceCommandKind.SlowDown: return r.Aircraft + (zh ? " 减速" : " slow down");
+                case VoiceCommandKind.Corridor: return r.Aircraft + (zh ? " 走廊 " : " corridor ") + r.CorridorId;
                 case VoiceCommandKind.Waypoint:
                 case VoiceCommandKind.Destination:
                     return zh ? $"{r.Aircraft} 飞往 {r.Waypoint}" : $"{r.Aircraft} DCT {r.Waypoint}";
@@ -501,11 +737,28 @@ namespace MiniAirwaysVoiceMod.Core
             return clean.Length > 72 ? clean.Substring(0, 72) + "..." : clean;
         }
 
-        private string FileTranscription(VoiceProfile profile, string model, byte[] wav, string language, MapVocabulary vocab)
+        // The current UI stores even the official services as "custom".
+        // Limit additional context to the exact endpoints/models that support
+        // the field. A proxy using a similar model ID must not gain scene data.
+        static bool SupportsRadioPrompt(VoiceProfile profile, string model)
         {
-            string url = profile.BaseUrl + "/audio/transcriptions";
-            string boundary = "----MiniAirwaysVoiceBoundary" + Guid.NewGuid().ToString("N");
+            if (profile.Provider == "openai" || profile.Provider == "groq") return true;
+            if (profile.Provider != ProviderCatalog.Custom || string.IsNullOrWhiteSpace(model)) return false;
+            string endpoint = profile.BaseUrl?.TrimEnd('/');
+            if (string.Equals(endpoint, "https://api.groq.com/openai/v1", StringComparison.OrdinalIgnoreCase))
+                return model.Equals("whisper-large-v3", StringComparison.OrdinalIgnoreCase) ||
+                    model.Equals("whisper-large-v3-turbo", StringComparison.OrdinalIgnoreCase);
+            if (!string.Equals(endpoint, "https://api.openai.com/v1", StringComparison.OrdinalIgnoreCase)) return false;
+            return model.Equals("whisper-1", StringComparison.OrdinalIgnoreCase) ||
+                model.Equals("gpt-transcribe", StringComparison.OrdinalIgnoreCase) ||
+                model.Equals("gpt-4o-transcribe", StringComparison.OrdinalIgnoreCase) ||
+                model.Equals("gpt-4o-mini-transcribe", StringComparison.OrdinalIgnoreCase) ||
+                model.Equals("gpt-4o-mini-transcribe-2025-12-15", StringComparison.OrdinalIgnoreCase);
+        }
 
+        internal static byte[] TranscriptionBody(VoiceProfile profile, string model, byte[] wav, string language,
+            MapVocabulary vocab, string boundary)
+        {
             using var body = new MemoryStream();
             void WriteField(string name, string value)
             {
@@ -514,11 +767,11 @@ namespace MiniAirwaysVoiceMod.Core
             }
 
             WriteField("model", model);
-            if (profile.Provider == "openai" || profile.Provider == "groq")
+            if (SupportsRadioPrompt(profile, model))
             {
                 if (vocab?.SingleLanguage == true && !string.IsNullOrEmpty(language))
                     WriteField("language", language.Split('-')[0]);
-                if (vocab != null && ProviderCatalog.AsrOnlyModels.Contains(model))
+                if (vocab != null && !vocab.LockPracticeLanguage && ProviderCatalog.AsrOnlyModels.Contains(model))
                     WriteField("prompt", CommandParser.BuildRadioHint(vocab, language));
             }
 
@@ -527,12 +780,19 @@ namespace MiniAirwaysVoiceMod.Core
             body.Write(wav, 0, wav.Length);
             byte[] footer = Encoding.UTF8.GetBytes($"\r\n--{boundary}--\r\n");
             body.Write(footer, 0, footer.Length);
+            return body.ToArray();
+        }
 
+        private string FileTranscription(VoiceProfile profile, string model, byte[] wav, string language, MapVocabulary vocab)
+        {
+            string url = profile.BaseUrl + "/audio/transcriptions";
+            string boundary = "----MiniAirwaysVoiceBoundary" + Guid.NewGuid().ToString("N");
+            var body = TranscriptionBody(profile, model, wav, language, vocab, boundary);
             var headers = new Dictionary<string, string>();
             if (!string.IsNullOrEmpty(profile.Key))
                 headers["Authorization"] = "Bearer " + profile.Key;
 
-            byte[] raw = PostRaw(url, "multipart/form-data; boundary=" + boundary, body.ToArray(), headers);
+            byte[] raw = PostRaw(url, "multipart/form-data; boundary=" + boundary, body, headers);
             JObject obj = DecodeJsonObject(raw);
             return RequireText(obj?["text"]?.Value<string>(), 500);
         }

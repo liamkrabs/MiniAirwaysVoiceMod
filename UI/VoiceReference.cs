@@ -155,7 +155,7 @@ internal sealed class VoiceReference
         var active = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         void Include(string callsign)
         {
-            if (callsign != null && callsign.Length >= 4) active.Add(callsign.Substring(0, 3));
+            if (callsign != null && callsign.Length >= 4) active.Add(VoiceAirlines.CarrierCode(callsign));
         }
         if (AircraftManager.Instance != null)
             foreach (var flight in AircraftManager.GetAircraft())

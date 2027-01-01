@@ -38,7 +38,7 @@ internal sealed class VoiceFlightUi : IDisposable
     readonly TMP_Text[] examples = new TMP_Text[VoiceTutorial.Items.Length];
     readonly TMP_Text[] readings = new TMP_Text[VoiceTutorial.Items.Length];
     readonly Button finish;
-    TMP_Text connectionLabel, trainingHint;
+    TMP_Text trainingHint;
     string defaultTrainingHint, lastInputHint, lastAirportTitleHint;
 
     readonly TMP_Text heard, aircraft, action, target;
@@ -124,23 +124,6 @@ internal sealed class VoiceFlightUi : IDisposable
             var link = pages[(int)Page.Confirm].transform.Find("Content/Text2").GetComponent<TMP_Text>();
             link.raycastTarget = true;
             link.gameObject.AddComponent<Button>().onClick.AddListener(NativeOptionsInjector.OpenDuringFlight);
-            if (Application.platform == RuntimePlatform.OSXPlayer)
-            {
-                var source = ui.Field<Button>(settings, "nextPageBtn");
-                var toggle = Object.Instantiate(source, pages[(int)Page.Confirm].transform);
-                toggle.name = "BluetoothMicrophone";
-                toggle.onClick = new Button.ButtonClickedEvent();
-                var rect = (RectTransform)toggle.transform;
-                rect.anchorMin = rect.anchorMax = new Vector2(.5f, 0);
-                rect.pivot = new Vector2(.5f, 0);
-                rect.anchoredPosition = new Vector2(0, 100);
-                rect.sizeDelta = new Vector2(700, 60);
-                connectionLabel = toggle.GetComponentInChildren<TMP_Text>(true);
-                toggle.onClick.AddListener(() => {
-                    session.Recorder.SetKeepInputOpen(!session.Recorder.KeepInputOpen);
-                    RefreshConnectionLabel();
-                });
-            }
             Bind(Script("VOInfo"), "nextPageButton", () => Show(Page.Tutorial));
             var tutorial = Script("VOTutorial");
             finish = Bind(tutorial, "nextPageBtn", () => Show(Page.Flight));
@@ -261,6 +244,15 @@ internal sealed class VoiceFlightUi : IDisposable
         Place(checks, GuideInset, middle - 288, BodyWidth, 0);
         checks.GetComponent<VerticalLayoutGroup>().spacing = 14;
         Place(system.Find("Error"), GuideInset, middle + 235, BodyWidth, 90);
+        // The imported child reserves 200 units on the right for the old
+        // inline button. Continue now lives in the manual's own footer.
+        var error = ui.Field<TMP_Text>(checklist, "errorText");
+        error.rectTransform.offsetMin = error.rectTransform.offsetMax = Vector2.zero;
+        error.alignment = TextAlignmentOptions.Center;
+        error.enableAutoSizing = true;
+        error.fontSizeMin = 18;
+        error.fontSizeMax = 24;
+        error.enableWordWrapping = true;
 
         Place(confirmBody, GuideInset, 300, BodyWidth, 280);
         Place(confirmBody.Find("Text2"), 0, 84, BodyWidth, 62);
@@ -268,15 +260,11 @@ internal sealed class VoiceFlightUi : IDisposable
         foreach (var label in confirmBody.GetComponentsInChildren<TMP_Text>(true))
             label.alignment = TextAlignmentOptions.Center;
         CenterConfirmDeviceRow();
-        if (connectionLabel != null)
-        {
-            var toggle = (RectTransform)connectionLabel.GetComponentInParent<Button>(true).transform;
-            toggle.anchorMin = toggle.anchorMax = toggle.pivot = Vector2.zero;
-            toggle.anchoredPosition = new Vector2(GuideInset, 34);
-            toggle.sizeDelta = new Vector2(BodyWidth - 416, 44);
-        }
 
         var info = pages[(int)Page.Info].transform;
+        // The imported page can be active while the guide is being built.
+        // Prepare its movie only when the player actually opens that page.
+        info.gameObject.SetActive(false);
         var description = manual.Description;
         description.transform.SetParent(info, false);
         ui.UseText(Script("VOInfo"), "infoText", description);
@@ -345,7 +333,7 @@ internal sealed class VoiceFlightUi : IDisposable
             float top = ReadoutTop;
             if (confirm)
             {
-                float bottom = guideCard.rect.height - (connectionLabel != null ? 100f : 0f);
+                float bottom = guideCard.rect.height - 138f;
                 float groupHeight = readout.Height + gap + body.rect.height;
                 top = Mathf.Max(manual.TitleHeight + 24f, (manual.TitleHeight + bottom - groupHeight) * .5f);
             }
@@ -429,7 +417,6 @@ internal sealed class VoiceFlightUi : IDisposable
             .Replace("{Telephony}", example.Spoken(speechZh)));
         defaultTrainingHint = UiLocalizationHelper.L("TutorialHint", ptt);
         trainingHint.text = defaultTrainingHint;
-        RefreshConnectionLabel();
         Label(Script("VOTutorial"), "openSpeechTrainingBtn", UiLocalizationHelper.L("BtnVoiceSettings"));
         Label(settings, "nextPageBtn", UiLocalizationHelper.L("BtnViewTutorial"));
         Label(settings, "playBtn", UiLocalizationHelper.L("BtnStartFlight"));
@@ -456,14 +443,6 @@ internal sealed class VoiceFlightUi : IDisposable
         reference.SetLanguage(locale, speechZh);
         CenterConfirmDeviceRow();
         if (IsGuide) RefreshTitle();
-    }
-
-    void RefreshConnectionLabel()
-    {
-        if (connectionLabel != null)
-            connectionLabel.text = session.Recorder.KeepInputOpen
-                ? UiLocalizationHelper.L("KeepMicOn")
-                : UiLocalizationHelper.L("KeepMicOff");
     }
 
     void SelectLanguage(bool zh)
@@ -577,7 +556,11 @@ internal sealed class VoiceFlightUi : IDisposable
             mic.sprite = confirmMic.sprite = sprite;
             mic.color = confirmMic.color = new Color(1, 1, 1, session.Recorder.IsRecording ? 1f : .55f);
         }
-        if (!visible) return;
+        if (!visible)
+        {
+            runwayLabels.Update(false);
+            return;
+        }
         if (IsGuide) FitGuide();
         var upgrades = UpgradeManager.Instance;
         if (upgrades != null && upgrades.HasShowingUpgradePanel && upgradePanel == null)
@@ -674,7 +657,19 @@ internal sealed class VoiceFlightUi : IDisposable
         {
             case VoiceCommandKind.Takeoff: action.text = L("ACT_TakeOff"); break;
             case VoiceCommandKind.Land: action.text = L("ACT_Land"); break;
-            case VoiceCommandKind.Heading: action.text = L("ACT_FlyHeading"); break;
+            case VoiceCommandKind.Heading:
+                action.text = L("ACT_FlyHeading");
+                if (result.Accepted && int.TryParse(result.Heading, out int degrees) && CommandChecks.IsAllowedHeading(degrees))
+                    target.text = CommandChecks.PointerHeading(degrees).ToString("D3");
+                break;
+            case VoiceCommandKind.Climb: action.text = L("ACT_Climb"); break;
+            case VoiceCommandKind.Descend: action.text = L("ACT_Descend"); break;
+            case VoiceCommandKind.SpeedUp: action.text = L("ACT_SpeedUp"); break;
+            case VoiceCommandKind.SlowDown: action.text = L("ACT_SlowDown"); break;
+            case VoiceCommandKind.Corridor:
+                action.text = L("ACT_Corridor");
+                target.text = result.CorridorId.ToString();
+                break;
             case VoiceCommandKind.Status: action.text = L("ACT_Status"); break;
             case VoiceCommandKind.Waypoint: action.text = L("ACT_ToWaypoint"); break;
             case VoiceCommandKind.Destination: action.text = L("ACT_ToDestination"); break;
@@ -689,6 +684,7 @@ internal sealed class VoiceFlightUi : IDisposable
 
     public void Dispose()
     {
+        runwayLabels?.Dispose();
         audio?.Dispose();
         ui?.Dispose();
         if (canvas != null) { canvas.SetActive(false); Object.Destroy(canvas); }

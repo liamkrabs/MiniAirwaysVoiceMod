@@ -69,7 +69,7 @@ namespace MiniAirwaysVoiceMod.UI
         private static BaseModPageStyle _hostStyle; // Compatible with older hosts without CreateTabScroll.
         private static BaseModOptionsBridge.TabFrame _sharedFrame;
         private static TMP_Text _localBtnTxt, _micResult;
-        private static Button _localDownloadBtn, _beginnerBtn, _pauseBtn, _denoiseBtn, _testBtn, _micTestBtn, _saveKeyBtn;
+        private static Button _localDownloadBtn, _beginnerBtn, _pauseBtn, _denoiseBtn, _preventClippingBtn, _testBtn, _micTestBtn, _saveKeyBtn;
         private static TMP_InputField _baseUrlInput, _modelInput, _keyInput;
         private static Sprite _onSprite, _offSprite;
         private static AudioRecorder _sandboxRecorder;
@@ -183,8 +183,13 @@ namespace MiniAirwaysVoiceMod.UI
 
         private static bool AcceptCapture(string key)
         {
-            if (SharedHost.CheckBinding("voice", key, false) != 0 ||
-                !Enum.TryParse(key, out KeyCode code) || code == KeyCode.None || code >= KeyCode.Mouse0)
+            _capturedFrame = Time.frameCount;
+            if (!Enum.TryParse(key, out KeyCode code) || code == KeyCode.None || code >= KeyCode.Mouse0 ||
+                (SharedHost.HasInput ? SharedHost.CheckBinding("voice", key, false) != 0 :
+                    code is KeyCode.Escape or KeyCode.Tab or KeyCode.Space or KeyCode.Alpha1 or KeyCode.Alpha2
+                        or KeyCode.Alpha3 or KeyCode.Alpha5 or KeyCode.Keypad1 or KeyCode.Keypad2
+                        or KeyCode.Keypad3 or KeyCode.Keypad5 or KeyCode.Z or KeyCode.X ||
+                    Game.ModCompatibilityController.UsesFlightKey(key)))
             {
                 if (_pttValTxt != null) _pttValTxt.text = UiLocalizationHelper.L("OptKeyUnavailable");
                 return false;
@@ -272,13 +277,8 @@ namespace MiniAirwaysVoiceMod.UI
                     if (kc == KeyCode.None || kc >= KeyCode.Mouse0) continue;
                     if (Input.GetKeyDown(kc))
                     {
-                        _capturingKey = false;
-                        _capturedFrame = Time.frameCount;
-                        if (kc != KeyCode.Escape)
-                        {
-                            Plugin.ModConfig.PttKey.Value = kc;
-                        }
-                        RefreshFieldTexts();
+                        if (kc == KeyCode.Escape) EndCapture();
+                        else AcceptCapture(kc.ToString());
                         break;
                     }
                 }
@@ -769,6 +769,14 @@ namespace MiniAirwaysVoiceMod.UI
             _micResult = _micAction.Result;
             RowButton(pushToTalk, "PttBtn", "F",
                 ToggleCapture, out _pttValTxt, font);
+            var preventClipping = TitledRow("PreventClipping", Loc("OptPreventClipping"));
+            OptionHelp.Attach(preventClipping, root, Loc("OptPreventClippingHelp"), FontSize);
+            _preventClippingBtn = CreateStockToggleButton(preventClipping, toggleTpl, new Vector2(ColumnX, 0),
+                () =>
+                {
+                    Plugin.ModConfig.PreventClipping.Value = !Plugin.ModConfig.PreventClipping.Value;
+                    RefreshToggleSprites();
+                });
             var beginner = TitledRow("Beginner", Loc("OptBeginner"));
             OptionHelp.Attach(beginner, root, Loc("OptLenientHelp"), FontSize);
             _beginnerBtn = CreateStockToggleButton(beginner, toggleTpl, new Vector2(ColumnX, 0),
@@ -1536,6 +1544,8 @@ namespace MiniAirwaysVoiceMod.UI
 
         private static void RefreshToggleSprites()
         {
+            if (_preventClippingBtn != null && _onSprite != null && _offSprite != null)
+                _preventClippingBtn.GetComponent<Image>().sprite = Plugin.ModConfig.PreventClipping.Value ? _onSprite : _offSprite;
             if (_beginnerBtn != null)
             {
                 var img = _beginnerBtn.GetComponent<Image>();

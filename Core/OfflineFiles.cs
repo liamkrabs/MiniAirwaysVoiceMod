@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 
 namespace MiniAirwaysVoiceMod.Core
@@ -24,9 +25,82 @@ namespace MiniAirwaysVoiceMod.Core
         {
             if (!Present(path)) return false;
             using var stream = File.OpenRead(path);
-            using var hash = SHA256.Create();
-            return string.Equals(BitConverter.ToString(hash.ComputeHash(stream)).Replace("-", ""),
+            return string.Equals(BitConverter.ToString(FileDigest(stream)).Replace("-", ""),
                 sha256, StringComparison.OrdinalIgnoreCase);
+        }
+
+        // Verify every byte on every load, including language changes. Mono's
+        // managed implementation takes several seconds on the 239 MB model.
+        const string BCrypt = "bcrypt.dll";
+        [DllImport(BCrypt, ExactSpelling = true, CharSet = CharSet.Unicode)]
+        static extern int BCryptOpenAlgorithmProvider(out IntPtr provider, string algorithm, string implementation, uint flags);
+        [DllImport(BCrypt)] static extern int BCryptCloseAlgorithmProvider(IntPtr provider, uint flags);
+        [DllImport(BCrypt)] static extern int BCryptCreateHash(IntPtr provider, out IntPtr hash, IntPtr storage, uint storageSize, IntPtr secret, uint secretSize, uint flags);
+        [DllImport(BCrypt)] static extern int BCryptHashData(IntPtr hash, [In] byte[] data, uint count, uint flags);
+        [DllImport(BCrypt)] static extern int BCryptFinishHash(IntPtr hash, [Out] byte[] digest, uint count, uint flags);
+        [DllImport(BCrypt)] static extern int BCryptDestroyHash(IntPtr hash);
+
+        private static byte[] WindowsDigest(Stream stream)
+        {
+            if (BCryptOpenAlgorithmProvider(out var provider, "SHA256", null, 0) != 0) return null;
+            try
+            {
+                if (BCryptCreateHash(provider, out var handle, IntPtr.Zero, 0, IntPtr.Zero, 0, 0) != 0) return null;
+                try
+                {
+                    var buffer = new byte[128 * 1024];
+                    int count;
+                    while ((count = stream.Read(buffer, 0, buffer.Length)) > 0)
+                        if (BCryptHashData(handle, buffer, (uint)count, 0) != 0) return null;
+                    var digest = new byte[32];
+                    return BCryptFinishHash(handle, digest, (uint)digest.Length, 0) == 0 ? digest : null;
+                }
+                finally { BCryptDestroyHash(handle); }
+            }
+            finally { BCryptCloseAlgorithmProvider(provider, 0); }
+        }
+
+        // CommonDigest.h defines CC_SHA256_CTX as 2 + 8 + 16 uint32_t fields.
+        const string CommonCrypto = "/usr/lib/system/libcommonCrypto.dylib";
+        [DllImport(CommonCrypto)] static extern int CC_SHA256_Init([In, Out] uint[] context);
+        [DllImport(CommonCrypto)] static extern int CC_SHA256_Update([In, Out] uint[] context, byte[] data, uint count);
+        [DllImport(CommonCrypto)] static extern int CC_SHA256_Final([Out] byte[] digest, [In, Out] uint[] context);
+
+        internal static byte[] FileDigest(Stream stream)
+        {
+            if (stream.CanSeek && (RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ||
+                                  RuntimeInformation.IsOSPlatform(OSPlatform.OSX)))
+            {
+                long start = stream.Position;
+                try
+                {
+                    if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+                    {
+                        var digest = WindowsDigest(stream);
+                        if (digest != null) return digest;
+                    }
+                    else
+                    {
+                        var state = new uint[26];
+                        if (CC_SHA256_Init(state) == 1)
+                        {
+                            var buffer = new byte[128 * 1024];
+                            int count;
+                            while ((count = stream.Read(buffer, 0, buffer.Length)) != 0)
+                                if (CC_SHA256_Update(state, buffer, (uint)count) != 1) break;
+                            var digest = new byte[32];
+                            if (count == 0 && CC_SHA256_Final(digest, state) == 1) return digest;
+                        }
+                    }
+                }
+                catch (DllNotFoundException) { }
+                catch (EntryPointNotFoundException) { }
+                catch (BadImageFormatException) { }
+                // An unavailable native API cannot skip even part of a file.
+                stream.Position = start;
+            }
+            using var hash = SHA256.Create();
+            return hash.ComputeHash(stream);
         }
 
         internal void Verify(string path)

@@ -26,7 +26,12 @@ namespace MiniAirwaysVoiceMod.Core
         Land = 3,
         Heading = 4,
         Destination = 5,
-        Waypoint = 6
+        Waypoint = 6,
+        Climb = 7,
+        Descend = 8,
+        SpeedUp = 9,
+        SlowDown = 10,
+        Corridor = 11
     }
 
     public sealed class ProviderPreset
@@ -90,6 +95,9 @@ namespace MiniAirwaysVoiceMod.Core
         public string Heading { get; set; } = "";
         public string Waypoint { get; set; } = "";
         public string TurnDirection { get; set; } = ""; // "", "L", "R"
+        // The aircraft colour and destination colour are independent.
+        internal string SubjectColor { get; set; }
+        public int CorridorId { get; set; }
         public int ApronIndex { get; set; } = -1;       // 0-based apron index for Mod-branch takeoff
         public string ColorHint { get; set; } = "";     // Optional color hint (Yellow/Red/Orange/LightBlue/Green/Pink)
 
@@ -98,6 +106,12 @@ namespace MiniAirwaysVoiceMod.Core
             Accepted = false,
             Kind = VoiceCommandKind.None,
             Message = message ?? ""
+        };
+
+        internal static VoiceCommandResult RepeatFlight(string heard) => new VoiceCommandResult
+        {
+            Message = heard ?? "",
+            RejectionReason = VoiceRejectionReason.RetryFlight
         };
 
         internal string Feedback(bool chinese) => Feedback(chinese ? "zh-Hans" : "en");
@@ -119,12 +133,18 @@ namespace MiniAirwaysVoiceMod.Core
                     break;
                 case VoiceRejectionReason.NoWords:
                     return UI.VoiceModLocalization.Get("RejNoWords", locale);
+                case VoiceRejectionReason.RetryFlight:
+                    key = "RejRetryFlight";
+                    break;
                 case VoiceRejectionReason.UnresolvedFlight:
                 case VoiceRejectionReason.Callsign:
                     key = "RejCallsign";
                     break;
                 case VoiceRejectionReason.Runway:
                     key = "RejRunway";
+                    break;
+                case VoiceRejectionReason.HeadingStep:
+                    key = "ExecHeadingStep";
                     break;
                 case VoiceRejectionReason.Unsupported:
                     key = "RejUnsupported";
@@ -139,7 +159,7 @@ namespace MiniAirwaysVoiceMod.Core
         }
     }
 
-    internal enum VoiceRejectionReason { None, NoWords, Callsign, Runway, Unsupported, Unrecognized, RadioLanguage, EnglishOnly, UnresolvedFlight }
+    internal enum VoiceRejectionReason { None, NoWords, Callsign, Runway, Unsupported, Unrecognized, RadioLanguage, EnglishOnly, UnresolvedFlight, HeadingStep, RetryFlight }
 
     public class VoiceException : Exception
     {

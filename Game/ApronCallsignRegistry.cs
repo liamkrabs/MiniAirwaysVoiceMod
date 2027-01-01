@@ -1,3 +1,4 @@
+using MiniAirways.Presentation;
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -28,11 +29,14 @@ namespace MiniAirwaysVoiceMod.Game
         private readonly HashSet<string> used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private readonly System.Random _rng = new System.Random();
 
+        internal TakeoffTask TestFlightTask { get; set; }
+
         public IReadOnlyList<ApronEntry> CurrentEntries { get; private set; } = Array.Empty<ApronEntry>();
 
         public void Clear()
         {
             _taskCallsigns.Clear();
+            TestFlightTask = null;
             CurrentEntries = Array.Empty<ApronEntry>();
         }
 
@@ -62,6 +66,12 @@ namespace MiniAirwaysVoiceMod.Game
                     aliveIds.Add(id);
                     // The base mod learns a stopover's inbound callsign just after
                     // creating its apron task. Recheck even already-known slots.
+                    if (ap.takeoffTask == TestFlightTask)
+                    {
+                        _taskCallsigns[id] = VoiceAirlines.ShanghaiTestFlight;
+                        used.Add(VoiceAirlines.ShanghaiTestFlight);
+                        continue;
+                    }
                     string inherited = ModCompatibilityController.StopoverCallsign(ap.takeoffTask);
                     if (VoiceAirlines.Contains(roster, inherited)) _taskCallsigns[id] = inherited;
                     if (_taskCallsigns.TryGetValue(id, out string existing) && VoiceAirlines.Contains(roster, existing))
@@ -128,8 +138,10 @@ namespace MiniAirwaysVoiceMod.Game
         internal void AssignAircraft(Aircraft aircraft)
         {
             var roster = VoiceModeState.Airport?.Airlines;
-            if (roster == null) return;
-            if (aircraft == null || VoiceAirlines.Contains(roster, aircraft.callsign)) return;
+            if (roster == null || aircraft == null) return;
+            // Scenario controllers own the identity, even outside the local roster.
+            if (AircraftLabels.HasFixedCallsign(aircraft)) return;
+            if (VoiceAirlines.Contains(roster, aircraft.callsign)) return;
             var used = new HashSet<string>(_taskCallsigns.Values, StringComparer.OrdinalIgnoreCase);
             if (AircraftManager.Instance != null)
                 foreach (var other in AircraftManager.GetAircraft())

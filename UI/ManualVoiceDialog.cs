@@ -86,6 +86,12 @@ internal sealed class ManualVoiceDialog
         BodyWidth = plaque.rect.width;
         TitleHeight = plaque.rect.height;
         title = plaque.GetComponentInChildren<TMP_Text>(true);
+        // Tell the shared font service this is a title. A standalone manual
+        // may already use a physical bold face; don't embolden it twice.
+        if (title.font == null || title.font.name.IndexOf("Bold", StringComparison.OrdinalIgnoreCase) < 0)
+            title.fontStyle |= FontStyles.Bold;
+        title.rectTransform.SetSizeWithCurrentAnchors(RectTransform.Axis.Vertical, TitleHeight);
+        title.alignment = TextAlignmentOptions.Center;
         titleSize = title.fontSize;
         title.enableAutoSizing = false;
         title.enableWordWrapping = false;
